@@ -2,14 +2,17 @@
 
 set -o pipefail
 
-sleep 1
-
 red='\e[91m'
 green='\e[92m'
 yellow='\e[93m'
-magenta='\e[95m'
 cyan='\e[96m'
 none='\e[0m'
+
+LATEST_VERSIONS_CACHE_TTL=300
+LATEST_VERSIONS_CACHE_TIME=0
+LATEST_XRAY_VERSION_CACHE=""
+LATEST_HYSTERIA_VERSION_CACHE=""
+LATEST_MIERU_VERSION_CACHE=""
 
 XRAY_INSTALL_SCRIPT="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 XRAY_RELEASE_API="https://api.github.com/repos/XTLS/Xray-core/releases/latest"
@@ -17,6 +20,9 @@ XRAY_CONFIG_FILE="/usr/local/etc/xray/config.json"
 HYSTERIA_INSTALL_SCRIPT="https://get.hy2.sh/"
 HYSTERIA_RELEASE_API="https://api.github.com/repos/apernet/hysteria/releases/latest"
 HYSTERIA_CONFIG_FILE="/etc/hysteria/config.yaml"
+MIERU_RELEASE_API="https://api.github.com/repos/enfein/mieru/releases/latest"
+MIERU_SERVER_CONFIG_FILE="/etc/mita/server.conf.pb"
+MIERU_TEMP_PATHS=()
 DOMAIN_CERT_DIR="/etc/domain/certs"
 LAST_CONFIG_BACKUP=""
 LAST_HYSTERIA_CONFIG_BACKUP=""
@@ -38,6 +44,70 @@ ok() {
 notice() {
     echo -e "${yellow}$1${none}"
 }
+
+run_as_root() {
+    if [[ $EUID -eq 0 ]]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+run_as_xray() {
+    if command -v sudo >/dev/null 2>&1; then
+        sudo -u xray -- "$@"
+    elif [[ $EUID -eq 0 ]] && command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid=xray --regid=xray --init-groups -- "$@"
+    else
+        warn "未找到 sudo 或 setpriv，无法以 xray 用户执行命令。"
+        return 1
+    fi
+}
+
+track_mieru_temp() {
+    [[ -n "${1:-}" ]] && MIERU_TEMP_PATHS+=("$1")
+}
+
+untrack_mieru_temp() {
+    local target="${1:-}"
+    local path
+    local -a remaining=()
+
+    [[ -z "$target" ]] && return
+    for path in "${MIERU_TEMP_PATHS[@]}"; do
+        [[ "$path" == "$target" ]] || remaining+=("$path")
+    done
+    MIERU_TEMP_PATHS=("${remaining[@]}")
+}
+
+remove_mieru_temp() {
+    local path="${1:-}"
+
+    [[ -z "$path" ]] && return
+    if [[ -d "$path" ]]; then
+        rm -rf -- "$path"
+    else
+        rm -f -- "$path"
+    fi
+    untrack_mieru_temp "$path"
+}
+
+cleanup_mieru_temps() {
+    local path
+
+    for path in "${MIERU_TEMP_PATHS[@]}"; do
+        [[ -z "$path" ]] && continue
+        if [[ -d "$path" ]]; then
+            rm -rf -- "$path"
+        else
+            rm -f -- "$path"
+        fi
+    done
+    MIERU_TEMP_PATHS=()
+}
+
+trap 'cleanup_mieru_temps' EXIT
+trap 'cleanup_mieru_temps; exit 130' INT TERM HUP
 
 run_xray_installer() {
     local script
@@ -77,11 +147,11 @@ print_logo() {
 }
 
 get_latest_xray_version() {
-    curl -fsSL "$XRAY_RELEASE_API" 2>/dev/null | grep -oP '"tag_name":\s*"\K[^"]+' | head -n 1
+    curl -fsSL --connect-timeout 3 --max-time 5 "$XRAY_RELEASE_API" 2>/dev/null | grep -oP '"tag_name":\s*"\K[^"]+' | head -n 1
 }
 
 get_latest_hysteria_version() {
-    curl -fsSL "$HYSTERIA_RELEASE_API" 2>/dev/null | grep -oP '"tag_name":\s*"\K[^"]+' | head -n 1
+    curl -fsSL --connect-timeout 3 --max-time 5 "$HYSTERIA_RELEASE_API" 2>/dev/null | grep -oP '"tag_name":\s*"\K[^"]+' | head -n 1
 }
 
 get_installed_xray_version() {
@@ -149,6 +219,122 @@ is_hysteria_running() {
     fi
 }
 
+get_latest_mieru_version() {
+    curl -fsSL --connect-timeout 3 --max-time 5 "$MIERU_RELEASE_API" 2>/dev/null | grep -oP '"tag_name":\s*"\K[^"]+' | head -n 1
+}
+
+get_installed_mieru_version() {
+    if ! command -v mita >/dev/null 2>&1; then
+        return 0
+    fi
+    mita version 2>/dev/null
+}
+
+normalize_mieru_version() {
+    local version="$1"
+
+    [[ -z "$version" ]] && return
+    version="${version#v}"
+    echo "v$version"
+}
+
+refresh_latest_versions() {
+    local now
+
+    now=$(date +%s)
+    if ((LATEST_VERSIONS_CACHE_TIME > 0 && now - LATEST_VERSIONS_CACHE_TIME < LATEST_VERSIONS_CACHE_TTL)); then
+        return 0
+    fi
+
+    LATEST_XRAY_VERSION_CACHE=$(get_latest_xray_version)
+    LATEST_HYSTERIA_VERSION_CACHE=$(get_latest_hysteria_version)
+    LATEST_MIERU_VERSION_CACHE=$(get_latest_mieru_version)
+    LATEST_VERSIONS_CACHE_TIME=$now
+}
+
+is_mita_running() {
+    local output
+
+    if ! command -v mita >/dev/null 2>&1; then
+        return 1
+    fi
+    if ! output=$(mita_cmd status 2>&1); then
+        return 1
+    fi
+    [[ "$output" == *'server status is "RUNNING"'* ]]
+}
+
+is_mieru_installed() {
+    command -v mita >/dev/null 2>&1
+}
+
+mita_cmd() {
+    run_as_root mita "$@"
+}
+
+ensure_mita_daemon() {
+    if ! command -v systemctl >/dev/null 2>&1; then
+        return 0
+    fi
+    if run_as_root systemctl is-active --quiet mita; then
+        return 0
+    fi
+    run_as_root systemctl enable --now mita >/dev/null 2>&1
+}
+
+generate_random_hex() {
+    local bytes="$1"
+
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex "$bytes"
+    else
+        od -An -N "$bytes" -tx1 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+get_public_ipv4() {
+    curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null
+}
+
+is_ipv4_address() {
+    local ip="$1"
+    local octet
+    local -a octets
+
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$ip"
+    for octet in "${octets[@]}"; do
+        ((10#$octet <= 255)) || return 1
+    done
+}
+
+check_mieru_time_sync() {
+    local synchronized
+    local confirm_continue
+
+    if ! command -v timedatectl >/dev/null 2>&1; then
+        notice "无法通过 timedatectl 确认时间同步状态，请确保 VPS 系统时间准确。"
+        return 0
+    fi
+
+    if ! synchronized=$(timedatectl show --property=NTPSynchronized --value 2>/dev/null); then
+        notice "无法读取 NTP 同步状态，请确保 VPS 系统时间准确。"
+        return 0
+    fi
+    if [[ "$synchronized" == "yes" ]]; then
+        return 0
+    fi
+    if [[ -z "$synchronized" ]]; then
+        notice "NTP 同步状态为空，请确保 VPS 系统时间准确。"
+        return 0
+    fi
+
+    warn "系统时间未同步。Mieru 的密钥与系统时间相关，时间偏差可能导致客户端无法连接。"
+    notice "建议先运行 'sudo timedatectl set-ntp true'，或启用 chrony / systemd-timesyncd。"
+    read -rp "是否仍然继续创建节点? [y/N]: " confirm_continue
+    [[ "$confirm_continue" =~ ^[Yy]$ ]]
+}
+
 is_bbr_enabled() {
     local congestion_control
     local default_qdisc
@@ -160,50 +346,45 @@ is_bbr_enabled() {
 }
 
 refresh_status() {
-    latest_xray_version=$(get_latest_xray_version)
-    installed_xray_version=$(get_installed_xray_version)
-    installed_xray_version=$(normalize_xray_version "$installed_xray_version")
-    installed_hysteria_version=$(get_installed_hysteria_version)
-    latest_hysteria_version=$(get_latest_hysteria_version)
-    latest_hysteria_version=$(normalize_hysteria_version "$latest_hysteria_version")
+    refresh_latest_versions
 
-    if [[ -z "$installed_xray_version" ]]; then
-        xray_running_status="$(notice "未安装")"
+    latest_xray_version=$(normalize_xray_version "$LATEST_XRAY_VERSION_CACHE")
+    installed_xray_version=$(normalize_xray_version "$(get_installed_xray_version)")
+    installed_mieru_version=$(normalize_mieru_version "$(get_installed_mieru_version)")
+    latest_mieru_version=$(normalize_mieru_version "$LATEST_MIERU_VERSION_CACHE")
+    installed_hysteria_version=$(normalize_hysteria_version "$(get_installed_hysteria_version)")
+    latest_hysteria_version=$(normalize_hysteria_version "$LATEST_HYSTERIA_VERSION_CACHE")
+
+    if ! command -v xray >/dev/null 2>&1; then
+        xray_running_status="not installed"
     elif is_xray_running; then
-        xray_running_status="$(ok "正常运行")"
+        xray_running_status="running"
     else
-        xray_running_status="$(notice "未运行")"
+        xray_running_status="stopped"
+    fi
+
+    if ! command -v mita >/dev/null 2>&1; then
+        mieru_status="not installed"
+    elif is_mita_running; then
+        mieru_status="running"
+    else
+        mieru_status="stopped"
     fi
 
     if ! command -v hysteria >/dev/null 2>&1; then
-        installed_hysteria_version="未安装"
-        hysteria_status="$(notice "未安装")"
+        hysteria_status="not installed"
+    elif is_hysteria_running; then
+        hysteria_status="running"
     else
-        [[ -z "$installed_hysteria_version" ]] && installed_hysteria_version="未知"
-    fi
-
-    if command -v hysteria >/dev/null 2>&1 && is_hysteria_running; then
-        hysteria_status="$(ok "正常运行")"
-    elif command -v hysteria >/dev/null 2>&1; then
-        hysteria_status="$(notice "未运行")"
-    fi
-
-    if is_bbr_enabled; then
-        bbr_status="$(ok "已安装")"
-    else
-        bbr_status="$(notice "未安装")"
+        hysteria_status="stopped"
     fi
 }
 
 print_status() {
     echo "---------------- 当前状态 ----------------"
-    echo -e "Xray 已安装版本: ${cyan}${installed_xray_version:-未安装}${none}"
-    echo -e "Xray 最新稳定版: ${cyan}${latest_xray_version:-未知}${none}"
-    echo -e "Xray 运行状态: ${xray_running_status}"
-    echo -e "Hysteria 2 已安装版本: ${cyan}${installed_hysteria_version}${none}"
-    echo -e "Hysteria 2 最新稳定版: ${cyan}${latest_hysteria_version:-未知}${none}"
-    echo -e "Hysteria 2 运行状态: ${hysteria_status}"
-    echo -e "BBR 状态: ${bbr_status}"
+    echo -e "Xray Status：${cyan}${xray_running_status}${none} Installed：${cyan}${installed_xray_version:--}${none} Latest：${cyan}${latest_xray_version:--}${none}"
+    echo -e "Mieru Status：${cyan}${mieru_status}${none} Installed：${cyan}${installed_mieru_version:--}${none} Latest：${cyan}${latest_mieru_version:--}${none}"
+    echo -e "Hysteria2 Status：${cyan}${hysteria_status}${none} Installed：${cyan}${installed_hysteria_version:--}${none} Latest：${cyan}${latest_hysteria_version:--}${none}"
     echo "------------------------------------------"
     echo
 }
@@ -305,18 +486,74 @@ uninstall_xray() {
     ok "Xray 已卸载。"
 }
 
+stop_xray() {
+    echo
+    echo -e "${yellow}停止 Xray${none}"
+    echo "----------------------------------------------------------------"
+    if ! command -v xray >/dev/null 2>&1; then
+        warn "未安装 Xray。"
+        return 1
+    fi
+    if ! is_xray_running; then
+        notice "Xray 当前未运行。"
+        return 0
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! run_as_root systemctl stop xray; then
+            warn "Xray 停止失败。"
+            return 1
+        fi
+    else
+        if ! run_as_root service xray stop; then
+            warn "Xray 停止失败。"
+            return 1
+        fi
+    fi
+
+    sleep 1
+    if is_xray_running; then
+        warn "Xray 停止失败。"
+        return 1
+    fi
+    ok "Xray 已停止。"
+}
+
+restart_xray_service() {
+    echo
+    echo -e "${yellow}重启 Xray${none}"
+    echo "----------------------------------------------------------------"
+    if ! command -v xray >/dev/null 2>&1; then
+        warn "未安装 Xray。"
+        return 1
+    fi
+    if ! restart_xray; then
+        warn "Xray 重启失败。"
+        return 1
+    fi
+
+    sleep 1
+    if ! is_xray_running; then
+        warn "Xray 重启后未正常运行。"
+        return 1
+    fi
+    ok "Xray 已正常运行。"
+}
+
 manage_xray_menu() {
     local choice
 
     while :; do
         echo
-        echo "请选择 xray 管理功能:"
-        echo "  1. 安装 xray"
-        echo "  2. 更新 xray（更新完成后自动重启）"
-        echo "  3. 更新 geodata"
-        echo "  4. 卸载 xray"
-        echo "  5. 返回上级菜单"
-        read -rp "请输入选项 [1-5]: " choice
+        echo "请选择 Xray 管理功能:"
+        echo "  1. 安装 Xray"
+        echo "  2. 更新 Xray"
+        echo "  3. 停止 Xray"
+        echo "  4. 重启 Xray"
+        echo "  5. 卸载 Xray"
+        echo "  6. 更新 geodata"
+        echo "  7. 返回上级菜单"
+        read -rp "请输入选项 [1-7]: " choice
 
         case "$choice" in
         1)
@@ -326,12 +563,18 @@ manage_xray_menu() {
             update_and_restart_xray
             ;;
         3)
-            update_xray_geodata
+            stop_xray
             ;;
         4)
-            uninstall_xray
+            restart_xray_service
             ;;
         5)
+            uninstall_xray
+            ;;
+        6)
+            update_xray_geodata
+            ;;
+        7)
             return
             ;;
         *)
@@ -355,7 +598,7 @@ install_hysteria2() {
     run_hysteria_installer || return 1
 
     if command -v systemctl >/dev/null 2>&1; then
-        if ! systemctl enable hysteria-server >/dev/null 2>&1; then
+        if ! run_as_root systemctl enable hysteria-server >/dev/null 2>&1; then
             warn "设置 Hysteria 2 开机启动失败，已停止当前操作。"
             return 1
         fi
@@ -450,17 +693,73 @@ uninstall_hysteria2() {
     fi
 }
 
+stop_hysteria2() {
+    echo
+    echo -e "${yellow}停止 Hysteria2${none}"
+    echo "----------------------------------------------------------------"
+    if ! is_hysteria_installed; then
+        warn "未安装 Hysteria2。"
+        return 1
+    fi
+    if ! is_hysteria_running; then
+        notice "Hysteria2 当前未运行。"
+        return 0
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! run_as_root systemctl stop hysteria-server; then
+            warn "Hysteria2 停止失败。"
+            return 1
+        fi
+    else
+        if ! run_as_root service hysteria-server stop; then
+            warn "Hysteria2 停止失败。"
+            return 1
+        fi
+    fi
+
+    sleep 1
+    if is_hysteria_running; then
+        warn "Hysteria2 停止失败。"
+        return 1
+    fi
+    ok "Hysteria2 已停止。"
+}
+
+restart_hysteria2_service() {
+    echo
+    echo -e "${yellow}重启 Hysteria2${none}"
+    echo "----------------------------------------------------------------"
+    if ! is_hysteria_installed; then
+        warn "未安装 Hysteria2。"
+        return 1
+    fi
+    if ! restart_hysteria2; then
+        warn "Hysteria2 重启失败。"
+        return 1
+    fi
+
+    sleep 1
+    if ! is_hysteria_running; then
+        warn "Hysteria2 重启后未正常运行。"
+        return 1
+    fi
+    ok "Hysteria2 已正常运行。"
+}
+
 manage_hysteria2_menu() {
     local choice
 
     while :; do
         echo
-        echo "请选择 hysteria 2 管理功能:"
-        echo "  1. 安装 hysteria 2"
-        echo "  2. 更新 hysteria 2（更新完成后自动重启）"
-        echo "  3. 卸载 hysteria 2"
-        echo "  4. 返回上级菜单"
-        read -rp "请输入选项 [1-4]: " choice
+        echo "请选择 Hysteria2 管理功能:"
+        echo "  1. 安装 Hysteria2"
+        echo "  2. 更新 Hysteria2"
+        echo "  3. 停止 Hysteria2"
+        echo "  4. 重启 Hysteria2"
+        echo "  5. 卸载 Hysteria2"
+        echo "  6. 返回上级菜单"
+        read -rp "请输入选项 [1-6]: " choice
 
         case "$choice" in
         1)
@@ -470,9 +769,15 @@ manage_hysteria2_menu() {
             update_and_restart_hysteria2
             ;;
         3)
-            uninstall_hysteria2
+            stop_hysteria2
             ;;
         4)
+            restart_hysteria2_service
+            ;;
+        5)
+            uninstall_hysteria2
+            ;;
+        6)
             return
             ;;
         *)
@@ -487,19 +792,19 @@ manage_hysteria2_menu() {
 
 restart_hysteria2() {
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl restart hysteria-server
+        run_as_root systemctl restart hysteria-server
     else
-        service hysteria-server restart
+        run_as_root service hysteria-server restart
     fi
 }
 
 write_hysteria2_config() {
-    local port="$1"
+    local listen_port_spec="$1"
     local cert_file="$2"
     local key_file="$3"
-    local password="$4"
-    local enable_obfs="$5"
-    local obfs_password="$6"
+    local auth_pass="$4"
+    local obfs_type="$5"
+    local obfs_pass="$6"
     local enable_masq="$7"
     local masq_url="$8"
 
@@ -519,18 +824,25 @@ write_hysteria2_config() {
     fi
 
     if ! {
-        printf '%s\n' "listen: :${port}"
+        printf '%s\n' "listen: :${listen_port_spec}"
         printf '%s\n' "tls:"
         printf '%s\n' "  cert: ${cert_file}"
         printf '%s\n' "  key: ${key_file}"
         printf '%s\n' "auth:"
         printf '%s\n' "  type: password"
-        printf '%s\n' "  password: ${password}"
-        if [[ "$enable_obfs" == "y" || "$enable_obfs" == "Y" ]]; then
+        printf '%s\n' "  password: ${auth_pass}"
+        if [[ "$obfs_type" == "salamander" ]]; then
             printf '%s\n' "obfs:"
             printf '%s\n' "  type: salamander"
             printf '%s\n' "  salamander:"
-            printf '%s\n' "    password: ${obfs_password}"
+            printf '%s\n' "    password: ${obfs_pass}"
+        elif [[ "$obfs_type" == "gecko" ]]; then
+            printf '%s\n' "obfs:"
+            printf '%s\n' "  type: gecko"
+            printf '%s\n' "  gecko:"
+            printf '%s\n' "    password: ${obfs_pass}"
+            printf '%s\n' "    minPacketSize: 512"
+            printf '%s\n' "    maxPacketSize: 1200"
         fi
         printf '%s\n' "quic:"
         printf '%s\n' "  initStreamReceiveWindow: 8388608"
@@ -553,19 +865,23 @@ write_hysteria2_config() {
 }
 
 generate_hysteria2_node() {
-    local server
-    local server_for_url
     local port
+    local port_range
+    local listen_port_spec
+    local node_port_spec
     local domain
     local cert_file
     local key_file
-    local password
-    local custom_password
-    local enable_obfs
-    local obfs_password
+    local auth_pass
+    local custom_auth
+    local enable_port_hopping
+    local obfs_choice
+    local obfs_type=""
+    local obfs_label=""
+    local obfs_pass
     local obfs_custom
-    local enable_masq
-    local masq_url
+    local enable_masq="n"
+    local masq_url="https://www.python.org/"
     local node_name
     local uri_query
     local hy2_url
@@ -579,57 +895,92 @@ generate_hysteria2_node() {
     echo -e "${yellow}生成 hysteria 2 节点${none}"
     echo "----------------------------------------------------------------"
 
-    server=$(read_required "请输入客户端连接的节点地址（域名或 IP）: ")
-    port=$(read_port "请输入监听端口 [默认 443]: " "443")
-    domain=$(read_required "请输入域名（作为 SNI，需与证书中的域名一致）: ")
-
-    if [[ "$domain" == *:* || "$domain" == */* ]]; then
-        warn "域名不能包含端口或路径。"
+    domain=$(read_required "请输入连接域名（同时作为 SNI，需与证书中的域名一致）: ")
+    domain="${domain,,}"
+    if [[ ! "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
+        warn "请输入有效域名，例如 example.com；不要填写 IP、协议、端口或路径。"
         return 1
     fi
 
+    read -rp "是否启用端口跳跃? [y/N]: " enable_port_hopping
+    if [[ "$enable_port_hopping" =~ ^[Yy]$ ]]; then
+        port_range=$(read_port_range "请输入端口范围 [默认 30000-40000]: " "30000-40000")
+        listen_port_spec="$port_range"
+        node_port_spec="$port_range"
+        if ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
+            warn "未检测到 nft 或 iptables，端口跳跃可能无法创建本地重定向规则。"
+        fi
+        notice "端口跳跃由 Hysteria 自动创建并清理本地重定向规则，需要 nftables 或 iptables。"
+    else
+        port=$(read_port "请输入监听端口 [默认 443]: " "443")
+        listen_port_spec="$port"
+        node_port_spec="$port"
+    fi
     echo -e "${yellow}提示: Hysteria 服务以 hysteria 用户运行，证书和私钥文件需要允许该用户读取。${none}"
     cert_file=$(read_existing_file "请输入 TLS 证书 fullchain 文件路径: ")
     key_file=$(read_existing_file "请输入 TLS 私钥文件路径: ")
 
+    echo
+    notice "启用 Salamander 或 Gecko 后服务端不再是标准 HTTP/3，masquerade 不可用；混淆与 masquerade 必须互斥。"
+    notice "伪装字段: masquerade.type、masquerade.proxy.url、rewriteHost；启用时固定使用 https://www.python.org/。"
+    echo
+
     if command -v openssl >/dev/null 2>&1; then
-        password=$(openssl rand -base64 16 | tr -d '\n')
+        auth_pass=$(openssl rand -base64 16 | tr -d '\r\n')
     else
-        password=$(dd if=/dev/urandom bs=18 count=1 status=none | base64 | tr -d '\n')
+        auth_pass=$(dd if=/dev/urandom bs=18 count=1 status=none | base64 | tr -d '\n')
     fi
-    if [[ -z "$password" ]]; then
+    if [[ -z "$auth_pass" ]]; then
         warn "生成 Hysteria 2 认证密码失败，已停止当前操作。"
         return 1
     fi
 
-    read -rp "$(echo -e "已生成认证密码: ${cyan}${password}${none}，直接回车使用，或输入自定义密码: ")" custom_password
-    if [[ -n "$custom_password" ]]; then
-        password="$custom_password"
+    read -rp "$(echo -e "已生成认证密码: ${cyan}${auth_pass}${none}，直接回车使用，或输入自定义密码: ")" custom_auth
+    if [[ -n "$custom_auth" ]]; then
+        auth_pass="$custom_auth"
     fi
 
-    read -rp "$(echo -e "是否启用 ${magenta}Salamander${none} 混淆? [y/N]: ")" enable_obfs
-    if [[ "$enable_obfs" == "y" || "$enable_obfs" == "Y" ]]; then
+    read -rp "$(echo -e "请选择混淆方式 [1-关闭 (默认) / 2-Salamander / 3-Gecko]: ")" obfs_choice
+    case "$obfs_choice" in
+    "" | 1)
+        obfs_type=""
+        obfs_label=""
+        ;;
+    2)
+        obfs_type="salamander"
+        obfs_label="Salamander"
+        ;;
+    3)
+        obfs_type="gecko"
+        obfs_label="Gecko"
+        ;;
+    *)
+        warn "混淆方式输入错误，已停止当前操作。"
+        return 1
+        ;;
+    esac
+
+    if [[ -n "$obfs_type" ]]; then
         if command -v openssl >/dev/null 2>&1; then
-            obfs_password=$(openssl rand -base64 12 | tr -d '\n')
+            obfs_pass=$(openssl rand -base64 12 | tr -d '\r\n')
         else
-            obfs_password=$(dd if=/dev/urandom bs=12 count=1 status=none | base64 | tr -d '\n')
+            obfs_pass=$(dd if=/dev/urandom bs=12 count=1 status=none | base64 | tr -d '\r\n')
         fi
-        if [[ -z "$obfs_password" ]]; then
-            warn "生成 Salamander 混淆密码失败，已停止当前操作。"
+        if [[ -z "$obfs_pass" ]]; then
+            warn "生成 ${obfs_label} 混淆密码失败，已停止当前操作。"
             return 1
         fi
-        read -rp "$(echo -e "已生成混淆密码: ${cyan}${obfs_password}${none}，直接回车使用，或输入自定义密码: ")" obfs_custom
+        read -rp "$(echo -e "已生成 ${obfs_label} 混淆密码: ${cyan}${obfs_pass}${none}，直接回车使用，或输入自定义密码: ")" obfs_custom
         if [[ -n "$obfs_custom" ]]; then
-            obfs_password="$obfs_custom"
+            obfs_pass="$obfs_custom"
         fi
+        warn "已启用 ${obfs_label} 混淆，masquerade 伪装失效；如需启用 masquerade，请关闭混淆后重新生成。"
+        enable_masq="n"
+    else
+        read -rp "是否启用 masquerade 伪装（固定使用 https://www.python.org/）? [y/N]: " enable_masq
     fi
 
-    read -rp "是否启用 masquerade 伪装（反代到指定网站，让端口看起来像普通网站）? [y/N]: " enable_masq
-    if [[ "$enable_masq" == "y" || "$enable_masq" == "Y" ]]; then
-        masq_url=$(read_required "请输入伪装目标 URL，例如 https://www.bing.com: ")
-    fi
-
-    if ! write_hysteria2_config "$port" "$cert_file" "$key_file" "$password" "$enable_obfs" "$obfs_password" "$enable_masq" "$masq_url"; then
+    if ! write_hysteria2_config "$listen_port_spec" "$cert_file" "$key_file" "$auth_pass" "$obfs_type" "$obfs_pass" "$enable_masq" "$masq_url"; then
         if [[ -n "$LAST_HYSTERIA_CONFIG_BACKUP" ]]; then
             restore_last_hysteria_config_backup
         fi
@@ -653,18 +1004,486 @@ generate_hysteria2_node() {
     fi
     ok "Hysteria 2 已正常运行。"
 
-    server_for_url=$(format_server_for_url "$server")
     uri_query="insecure=0&sni=${domain}"
-    if [[ "$enable_obfs" == "y" || "$enable_obfs" == "Y" ]]; then
-        uri_query+="&obfs=salamander&obfs-password=$(url_encode "$obfs_password")"
+    if [[ -n "$obfs_type" ]]; then
+        uri_query+="&obfs=${obfs_type}&obfs-password=$(url_encode "$obfs_pass")"
     fi
     node_name="HYSTERIA2"
-    hy2_url="hysteria2://$(url_encode "$password")@${server_for_url}:${port}?${uri_query}#${node_name}"
+    hy2_url="hysteria2://$(url_encode "$auth_pass")@${domain}:${node_port_spec}/?${uri_query}#${node_name}"
 
     echo
     echo "---------- Hysteria 2 节点信息 ----------"
+    echo -e "域名/SNI: ${cyan}${domain}${none}"
+    if [[ "$enable_port_hopping" =~ ^[Yy]$ ]]; then
+        echo -e "端口范围: ${cyan}${node_port_spec}${none}"
+        echo -e "端口跳跃间隔: ${cyan}客户端默认 30s${none}"
+    else
+        echo -e "端口: ${cyan}${node_port_spec}${none}"
+    fi
+    if [[ -n "$obfs_type" ]]; then
+        echo -e "混淆: ${cyan}${obfs_label}${none}"
+    else
+        echo -e "混淆: ${cyan}关闭${none}"
+    fi
+    if [[ "$enable_masq" =~ ^[Yy]$ ]]; then
+        echo -e "伪装: ${cyan}${masq_url}${none}"
+    else
+        echo -e "伪装: ${cyan}关闭${none}"
+    fi
     echo -e "${green}${hy2_url}${none}"
     echo "------------------------------------------"
+}
+
+get_mieru_package_type() {
+    if [[ -f /etc/debian_version ]] && command -v dpkg >/dev/null 2>&1; then
+        echo "deb"
+    elif command -v rpm >/dev/null 2>&1; then
+        echo "rpm"
+    elif command -v dpkg >/dev/null 2>&1; then
+        echo "deb"
+    fi
+}
+
+install_mieru_package() {
+    local action="$1"
+    local version
+    local arch
+    local deb_arch
+    local rpm_arch
+    local package_type
+    local package_name
+    local package_url
+    local checksum_name
+    local workdir
+    local target_user
+
+    version=$(get_latest_mieru_version)
+    if [[ -z "$version" ]]; then
+        warn "获取 Mieru 最新版本失败，已停止当前操作。"
+        return 1
+    fi
+    version="${version#v}"
+
+    arch=$(uname -m)
+    case "$arch" in
+    x86_64)
+        deb_arch="amd64"
+        rpm_arch="x86_64"
+        ;;
+    aarch64 | arm64)
+        deb_arch="arm64"
+        rpm_arch="aarch64"
+        ;;
+    *)
+        warn "不支持的 CPU 架构: $arch，已停止当前操作。"
+        return 1
+        ;;
+    esac
+
+    package_type=$(get_mieru_package_type)
+    if [[ -z "$package_type" ]]; then
+        warn "未找到 dpkg 或 rpm，无法安装 Mieru 服务端。"
+        return 1
+    fi
+
+    if [[ "$package_type" == "deb" ]]; then
+        package_name="mita_${version}_${deb_arch}.deb"
+    else
+        package_name="mita-${version}-1.${rpm_arch}.rpm"
+    fi
+    package_url="https://github.com/enfein/mieru/releases/download/v${version}/${package_name}"
+    checksum_name="${package_name}.sha256.txt"
+
+    if ! workdir=$(mktemp -d); then
+        warn "创建 Mieru 临时目录失败，已停止当前操作。"
+        return 1
+    fi
+    track_mieru_temp "$workdir"
+
+    echo "下载地址: ${package_url}"
+    if ! curl -fSsL -o "$workdir/$package_name" "$package_url"; then
+        warn "下载 Mieru 安装包失败，已停止当前操作。"
+        remove_mieru_temp "$workdir"
+        return 1
+    fi
+    if ! curl -fSsL -o "$workdir/$checksum_name" "${package_url}.sha256.txt"; then
+        warn "下载 Mieru 校验文件失败，已停止当前操作。"
+        remove_mieru_temp "$workdir"
+        return 1
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        warn "未找到 sha256sum，无法校验 Mieru 安装包。"
+        remove_mieru_temp "$workdir"
+        return 1
+    fi
+
+    echo -e "${yellow}校验 Mieru 安装包${none}"
+    if ! (cd "$workdir" && sha256sum -c "$checksum_name"); then
+        warn "Mieru 安装包 SHA256 校验失败，已停止当前操作。"
+        remove_mieru_temp "$workdir"
+        return 1
+    fi
+    ok "Mieru 安装包 SHA256 校验通过。"
+
+    echo -e "${yellow}${action} Mieru 服务端 (mita)${none}"
+    if [[ "$package_type" == "deb" ]]; then
+        if ! run_as_root dpkg -i "$workdir/$package_name"; then
+            warn "${action} Mieru 服务端失败，已停止当前操作。"
+            remove_mieru_temp "$workdir"
+            return 1
+        fi
+    else
+        if ! run_as_root rpm -Uvh --force "$workdir/$package_name"; then
+            warn "${action} Mieru 服务端失败，已停止当前操作。"
+            remove_mieru_temp "$workdir"
+            return 1
+        fi
+    fi
+    remove_mieru_temp "$workdir"
+
+    if ! ensure_mita_daemon; then
+        warn "Mieru 服务端守护进程启动失败，请检查 systemctl status mita。"
+        return 1
+    fi
+    if [[ "$action" == "更新" ]] && command -v systemctl >/dev/null 2>&1; then
+        if ! run_as_root systemctl restart mita; then
+            warn "Mieru 服务端重启失败，请检查 systemctl status mita。"
+            return 1
+        fi
+        sleep 1
+        if ! run_as_root systemctl is-active --quiet mita; then
+            warn "Mieru 服务端更新后未正常运行。"
+            return 1
+        fi
+    fi
+
+    target_user="${SUDO_USER:-}"
+    if [[ -z "$target_user" && $EUID -ne 0 ]]; then
+        target_user="$USER"
+    fi
+    if [[ -n "$target_user" && "$target_user" != "root" ]]; then
+        if run_as_root usermod -aG mita "$target_user" >/dev/null 2>&1; then
+            notice "已将用户 ${target_user} 加入 mita 组；重新登录后可直接运行 mita 命令。"
+        fi
+    fi
+
+    ok "Mieru 服务端 (mita) ${action}完成。"
+}
+
+install_mieru() {
+    echo
+    echo -e "${yellow}安装 Mieru 服务端 (mita) 最新版本${none}"
+    echo "----------------------------------------------------------------"
+    install_mieru_package "安装"
+}
+
+update_mieru() {
+    echo
+    echo -e "${yellow}更新 Mieru 服务端 (mita)${none}"
+    echo "----------------------------------------------------------------"
+    if ! is_mieru_installed; then
+        warn "未安装 Mieru 服务端，请先选择安装。"
+        return 1
+    fi
+    install_mieru_package "更新"
+}
+
+uninstall_mieru() {
+    echo
+    echo -e "${yellow}卸载 Mieru 服务端 (mita)${none}"
+    echo "----------------------------------------------------------------"
+
+    if command -v dpkg >/dev/null 2>&1 && dpkg -s mita >/dev/null 2>&1; then
+        if ! run_as_root dpkg -P mita; then
+            warn "卸载 Mieru 服务端失败，已停止当前操作。"
+            return 1
+        fi
+    elif command -v rpm >/dev/null 2>&1 && rpm -q mita >/dev/null 2>&1; then
+        if ! run_as_root rpm -e mita; then
+            warn "卸载 Mieru 服务端失败，已停止当前操作。"
+            return 1
+        fi
+    else
+        warn "未找到通过 dpkg 或 rpm 安装的 Mieru 服务端。"
+        return 1
+    fi
+
+    ok "Mieru 服务端 (mita) 已卸载。"
+}
+
+stop_mieru() {
+    echo
+    echo -e "${yellow}停止 Mieru${none}"
+    echo "----------------------------------------------------------------"
+    if ! is_mieru_installed; then
+        warn "未安装 Mieru。"
+        return 1
+    fi
+    if ! is_mita_running; then
+        notice "Mieru 当前未运行。"
+        return 0
+    fi
+    if ! mita_cmd stop; then
+        warn "Mieru 停止失败。"
+        return 1
+    fi
+
+    sleep 1
+    if is_mita_running; then
+        warn "Mieru 停止失败。"
+        return 1
+    fi
+    ok "Mieru 已停止。"
+}
+
+restart_mieru() {
+    echo
+    echo -e "${yellow}重启 Mieru${none}"
+    echo "----------------------------------------------------------------"
+    if ! is_mieru_installed; then
+        warn "未安装 Mieru。"
+        return 1
+    fi
+    if ! ensure_mita_daemon; then
+        warn "Mieru 服务端守护进程未运行，请检查 systemctl status mita。"
+        return 1
+    fi
+
+    mita_cmd stop >/dev/null 2>&1 || true
+    if ! mita_cmd start; then
+        warn "Mieru 重启失败。"
+        return 1
+    fi
+
+    sleep 1
+    if ! is_mita_running; then
+        warn "Mieru 重启后未正常运行。"
+        return 1
+    fi
+    ok "Mieru 已正常运行。"
+}
+
+generate_mieru_node() {
+    echo
+    echo -e "${yellow}创建 Mieru 节点${none}"
+    echo "----------------------------------------------------------------"
+
+    if ! is_mieru_installed; then
+        warn "未找到 mita 命令，请先进入『管理 Mieru』安装。"
+        return 1
+    fi
+    if ! ensure_mita_daemon; then
+        warn "Mieru 服务端守护进程未运行，请检查 systemctl status mita。"
+        return 1
+    fi
+    if ! check_mieru_time_sync; then
+        return 1
+    fi
+
+    local server
+    local detected_server
+    local input_server
+    local port
+    local transport="TCP"
+    local username
+    local mieru_pass
+    local config_file
+    local backup=""
+    local confirm_replace
+    local start_failed=0
+
+    detected_server=$(get_public_ipv4)
+    if [[ -n "$detected_server" ]] && is_ipv4_address "$detected_server"; then
+        read -rp "$(echo -e "检测到公网 IPv4: ${cyan}${detected_server}${none}，直接回车使用，或输入其他 IP: ")" input_server
+        server="${input_server:-$detected_server}"
+    else
+        server=$(read_required "未检测到公网 IPv4，请输入 VPS 公网 IP: ")
+    fi
+
+    if ! is_ipv4_address "$server" && [[ "$server" != *:* ]]; then
+        warn "请输入有效的 IPv4 或 IPv6 地址，不要填写域名、协议、端口或路径。"
+        return 1
+    fi
+    if [[ "$server" == *[[:space:]]* || "$server" == *"/"* || "$server" == *"?"* || "$server" == *"#"* || "$server" == *"@"* ]]; then
+        warn "节点地址格式不正确。"
+        return 1
+    fi
+    if [[ "$server" == *:* && ! "$server" =~ ^[0-9A-Fa-f:]+$ ]]; then
+        warn "节点地址格式不正确。"
+        return 1
+    fi
+
+    port=$(read_port "请输入 Mieru 监听端口 [默认 8443]: " "8443")
+    if ((10#$port < 1025)); then
+        warn "Mieru 端口必须在 1025-65535 之间。"
+        return 1
+    fi
+
+    if [[ -s "$MIERU_SERVER_CONFIG_FILE" ]]; then
+        warn "检测到现有 Mieru 服务端配置，继续将覆盖当前用户和端口。"
+        read -rp "是否继续创建/重建节点? [y/N]: " confirm_replace
+        [[ "$confirm_replace" =~ ^[Yy]$ ]] || return 0
+    fi
+
+    username="u$(generate_random_hex 8)"
+    mieru_pass=$(generate_random_hex 24)
+    if [[ ! "$username" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+        warn "生成 Mieru 用户名失败，已停止当前操作。"
+        return 1
+    fi
+    if [[ ! "$mieru_pass" =~ ^[A-Za-z0-9._~-]{12,64}$ ]]; then
+        warn "生成 Mieru 密码失败，已停止当前操作。"
+        return 1
+    fi
+
+    if ! config_file=$(mktemp); then
+        warn "创建 Mieru 临时配置文件失败，已停止当前操作。"
+        return 1
+    fi
+    track_mieru_temp "$config_file"
+    {
+        printf '%s\n' '{'
+        printf '%s\n' '    "portBindings": ['
+        printf '%s\n' '        {'
+        printf '%s\n' "            \"port\": ${port},"
+        printf '%s\n' "            \"protocol\": \"${transport}\""
+        printf '%s\n' '        }'
+        printf '%s\n' '    ],'
+        printf '%s\n' '    "users": ['
+        printf '%s\n' '        {'
+        printf '%s\n' "            \"name\": \"${username}\","
+        printf '%s\n' "            \"password\": \"${mieru_pass}\""
+        printf '%s\n' '        }'
+        printf '%s\n' '    ],'
+        printf '%s\n' '    "loggingLevel": "INFO",'
+        printf '%s\n' '    "mtu": 1400,'
+        printf '%s\n' '    "dns": {'
+        printf '%s\n' '        "dualStack": "PREFER_IPv4"'
+        printf '%s\n' '    }'
+        printf '%s\n' '}'
+    } > "$config_file"
+
+    if [[ -s "$MIERU_SERVER_CONFIG_FILE" ]]; then
+        if ! backup=$(mktemp); then
+            remove_mieru_temp "$config_file"
+            warn "创建 Mieru 配置备份文件失败，已停止当前操作。"
+            return 1
+        fi
+        track_mieru_temp "$backup"
+        if ! run_as_root cp "$MIERU_SERVER_CONFIG_FILE" "$backup"; then
+            remove_mieru_temp "$config_file"
+            remove_mieru_temp "$backup"
+            warn "备份现有 Mieru 配置失败，已停止当前操作。"
+            return 1
+        fi
+        chmod 600 "$backup"
+    fi
+
+    echo
+    echo -e "${yellow}写入 Mieru 服务端配置${none}"
+    echo "----------------------------------------------------------------"
+    if ! mita_cmd replace config "$config_file"; then
+        warn "写入 Mieru 服务端配置失败，已停止当前操作。"
+        remove_mieru_temp "$config_file"
+        [[ -n "$backup" ]] && remove_mieru_temp "$backup"
+        return 1
+    fi
+    remove_mieru_temp "$config_file"
+
+    echo
+    echo -e "${yellow}重启 Mieru 服务端${none}"
+    echo "----------------------------------------------------------------"
+    mita_cmd stop >/dev/null 2>&1 || true
+    if is_mita_running; then
+        warn "无法停止现有 Mieru 服务端代理。"
+        start_failed=1
+    fi
+    if [[ "$start_failed" -eq 0 ]] && ! mita_cmd start; then
+        start_failed=1
+    fi
+    sleep 1
+    if [[ "$start_failed" -eq 0 ]] && ! is_mita_running; then
+        start_failed=1
+    fi
+
+    if [[ "$start_failed" -eq 1 ]]; then
+        if [[ -n "$backup" ]]; then
+            untrack_mieru_temp "$backup"
+            warn "新配置启动失败，正在恢复旧配置。"
+            if run_as_root cp "$backup" "$MIERU_SERVER_CONFIG_FILE" &&
+                run_as_root chown mita:mita "$MIERU_SERVER_CONFIG_FILE" &&
+                run_as_root chmod 660 "$MIERU_SERVER_CONFIG_FILE" &&
+                run_as_root systemctl restart mita; then
+                sleep 1
+                if is_mita_running; then
+                    ok "已恢复旧配置，Mieru 服务端正常运行。"
+                    remove_mieru_temp "$backup"
+                else
+                    warn "已恢复旧配置，但 Mieru 服务端仍未运行。备份保留在 ${backup}"
+                fi
+            else
+                warn "恢复旧配置失败，备份保留在 ${backup}"
+            fi
+        else
+            warn "新配置启动失败，且没有可恢复的旧配置。"
+        fi
+        return 1
+    fi
+    [[ -n "$backup" ]] && remove_mieru_temp "$backup"
+    ok "Mieru 服务端已正常运行。"
+
+    echo
+    echo "---------- Mieru 节点信息 ----------"
+    echo -e "地址: ${cyan}${server}${none}"
+    echo -e "端口: ${cyan}${port}${none}"
+    echo -e "协议: ${cyan}${transport}${none}"
+    echo -e "用户名: ${cyan}${username}${none}"
+    echo -e "密码: ${cyan}${mieru_pass}${none}"
+    echo -e "分享链接: ${green}mierus://$(url_encode "$username"):$(url_encode "$mieru_pass")@$(format_server_for_url "$server")?port=${port}&protocol=${transport}&profile=default${none}"
+    echo "-------------------------------------"
+}
+
+manage_mieru_menu() {
+    local choice
+
+    while :; do
+        echo
+        echo "请选择 Mieru 管理功能:"
+        echo "  1. 安装 Mieru"
+        echo "  2. 更新 Mieru"
+        echo "  3. 停止 Mieru"
+        echo "  4. 重启 Mieru"
+        echo "  5. 卸载 Mieru"
+        echo "  6. 返回上级菜单"
+        read -rp "请输入选项 [1-6]: " choice
+
+        case "$choice" in
+        1)
+            install_mieru
+            ;;
+        2)
+            update_mieru
+            ;;
+        3)
+            stop_mieru
+            ;;
+        4)
+            restart_mieru
+            ;;
+        5)
+            uninstall_mieru
+            ;;
+        6)
+            return
+            ;;
+        *)
+            error
+            ;;
+        esac
+
+        echo
+        pause
+    done
 }
 
 validate_port() {
@@ -698,6 +1517,36 @@ read_port() {
 
         if validate_port "$port"; then
             echo "$port"
+            return
+        fi
+
+        error >&2
+    done
+}
+
+validate_port_range() {
+    local range="$1"
+    local start
+    local end
+
+    [[ "$range" =~ ^([0-9]+)-([0-9]+)$ ]] || return 1
+    start=$((10#${BASH_REMATCH[1]}))
+    end=$((10#${BASH_REMATCH[2]}))
+    ((start >= 1025 && end <= 65535 && start <= end))
+}
+
+read_port_range() {
+    local prompt="$1"
+    local default_range="$2"
+    local range
+
+    while :; do
+        read -rp "$prompt" range
+        [[ -z "$range" ]] && range="$default_range"
+        range="${range// /}"
+
+        if validate_port_range "$range"; then
+            echo "$range"
             return
         fi
 
@@ -835,9 +1684,9 @@ select_wildcard_cert() {
 
 restart_xray() {
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl restart xray
+        run_as_root systemctl restart xray
     else
-        service xray restart
+        run_as_root service xray restart
     fi
 }
 
@@ -849,13 +1698,45 @@ is_xray_running() {
     fi
 }
 
+prepare_xray_runtime_files() {
+    local log_dir="/var/log/xray"
+    local log_file
+
+    if ! id -u xray >/dev/null 2>&1; then
+        warn "未找到 xray 用户，请先重新安装 Xray。"
+        return 1
+    fi
+
+    if ! run_as_root chown root:xray "$XRAY_CONFIG_FILE" ||
+        ! run_as_root chmod 640 "$XRAY_CONFIG_FILE"; then
+        warn "修正 Xray 配置文件权限失败: ${XRAY_CONFIG_FILE}"
+        return 1
+    fi
+
+    if ! run_as_root mkdir -p "$log_dir" ||
+        ! run_as_root chown xray:xray "$log_dir" ||
+        ! run_as_root chmod 700 "$log_dir"; then
+        warn "准备 Xray 日志目录失败: ${log_dir}"
+        return 1
+    fi
+
+    for log_file in access.log error.log; do
+        if ! run_as_root touch "${log_dir}/${log_file}" ||
+            ! run_as_root chown xray:xray "${log_dir}/${log_file}" ||
+            ! run_as_root chmod 600 "${log_dir}/${log_file}"; then
+            warn "修正 Xray 日志文件权限失败: ${log_dir}/${log_file}"
+            return 1
+        fi
+    done
+}
+
 test_xray_config() {
     if ! command -v xray >/dev/null 2>&1; then
         warn "未找到 xray 命令，请先安装 xray。"
         return 1
     fi
 
-    xray run -test -config "$XRAY_CONFIG_FILE" >/tmp/xray_config_test.log 2>&1
+    run_as_xray xray run -test -config "$XRAY_CONFIG_FILE" >/tmp/xray_config_test.log 2>&1
 }
 
 restore_last_config_backup() {
@@ -886,15 +1767,25 @@ restore_last_config_backup() {
 }
 
 restart_and_check_xray() {
+    local test_log="/tmp/xray_config_test.log"
+
     echo
     echo -e "${yellow}测试 Xray 配置${none}"
     echo "----------------------------------------------------------------"
-    if ! test_xray_config; then
-        warn "Xray 配置测试失败，错误信息如下:"
-        cat /tmp/xray_config_test.log
+    rm -f "$test_log"
+    if ! prepare_xray_runtime_files; then
+        warn "准备 Xray 运行权限失败，正在恢复旧配置。"
         restore_last_config_backup
         return 1
     fi
+    if ! test_xray_config; then
+        warn "Xray 配置测试失败，错误信息如下:"
+        [[ -f "$test_log" ]] && cat "$test_log"
+        rm -f "$test_log"
+        restore_last_config_backup
+        return 1
+    fi
+    rm -f "$test_log"
 
     echo
     echo -e "${yellow}重启 Xray${none}"
@@ -1056,147 +1947,6 @@ with config_file.open("w", encoding="utf-8") as f:
 PY
 }
 
-write_vless_ws_tls_config() {
-    local listen_port="$1"
-    local uuid="$2"
-    local ws_path="$3"
-    local cert_file="$4"
-    local key_file="$5"
-
-    if ! command -v python3 >/dev/null 2>&1; then
-        warn "未找到 python3，正在安装 python3。"
-        if ! sudo apt update; then
-            warn "更新软件包索引失败，已停止当前操作。"
-            return 1
-        fi
-        if ! sudo apt install -y python3; then
-            warn "安装 python3 失败，已停止当前操作。"
-            return 1
-        fi
-    fi
-
-    if [[ -f "$XRAY_CONFIG_FILE" ]]; then
-        LAST_CONFIG_BACKUP="${XRAY_CONFIG_FILE}.bak.$(date +%Y%m%d%H%M%S)"
-        if ! cp "$XRAY_CONFIG_FILE" "$LAST_CONFIG_BACKUP"; then
-            warn "备份 Xray 配置失败，已停止当前操作。"
-            return 1
-        fi
-    else
-        LAST_CONFIG_BACKUP=""
-    fi
-
-    if ! mkdir -p "$(dirname "$XRAY_CONFIG_FILE")"; then
-        warn "创建 Xray 配置目录失败，已停止当前操作。"
-        return 1
-    fi
-
-    XRAY_CONFIG_FILE="$XRAY_CONFIG_FILE" \
-    XRAY_LISTEN_PORT="$listen_port" \
-    XRAY_UUID="$uuid" \
-    XRAY_WS_PATH="$ws_path" \
-    XRAY_CERT_FILE="$cert_file" \
-    XRAY_KEY_FILE="$key_file" \
-    python3 <<'PY'
-import json
-import os
-from pathlib import Path
-
-config_file = Path(os.environ["XRAY_CONFIG_FILE"])
-node_tag = "vless-ws-tls"
-
-default_config = {
-    "log": {
-        "access": "/var/log/xray/access.log",
-        "error": "/var/log/xray/error.log",
-        "loglevel": "warning",
-    },
-    "inbounds": [],
-    "outbounds": [
-        {"tag": "direct", "protocol": "freedom"},
-        {"tag": "block", "protocol": "blackhole"},
-    ],
-    "routing": {
-        "domainStrategy": "IPIfNonMatch",
-        "rules": [
-            {
-                "type": "field",
-                "ip": ["geoip:private"],
-                "outboundTag": "block",
-            }
-        ],
-    },
-}
-
-if config_file.exists() and config_file.stat().st_size > 0:
-    with config_file.open("r", encoding="utf-8") as f:
-        config = json.load(f)
-else:
-    config = default_config
-
-if not isinstance(config, dict):
-    config = default_config
-
-config.setdefault("log", default_config["log"])
-config.setdefault("inbounds", [])
-config.setdefault("outbounds", default_config["outbounds"])
-config.setdefault("routing", default_config["routing"])
-
-inbound = {
-    "tag": node_tag,
-    "listen": "0.0.0.0",
-    "port": int(os.environ["XRAY_LISTEN_PORT"]),
-    "protocol": "vless",
-    "settings": {
-        "clients": [
-            {
-                "id": os.environ["XRAY_UUID"],
-            }
-        ],
-        "decryption": "none",
-    },
-    "streamSettings": {
-        "network": "ws",
-        "security": "tls",
-        "tlsSettings": {
-            "certificates": [
-                {
-                    "certificateFile": os.environ["XRAY_CERT_FILE"],
-                    "keyFile": os.environ["XRAY_KEY_FILE"],
-                }
-            ],
-        },
-        "wsSettings": {
-            "path": os.environ["XRAY_WS_PATH"],
-        },
-    },
-    "sniffing": {
-        "enabled": True,
-        "destOverride": ["http", "tls"],
-    },
-}
-
-inbounds = config.get("inbounds")
-if not isinstance(inbounds, list):
-    inbounds = []
-
-replaced = False
-for index, item in enumerate(inbounds):
-    if isinstance(item, dict) and item.get("tag") == node_tag:
-        inbounds[index] = inbound
-        replaced = True
-        break
-
-if not replaced:
-    inbounds.append(inbound)
-
-config["inbounds"] = inbounds
-
-with config_file.open("w", encoding="utf-8") as f:
-    json.dump(config, f, ensure_ascii=False, indent=2)
-    f.write("\n")
-PY
-}
-
 write_vless_xhttp_config() {
     local port="$1" uuid="$2" path="$3" cert_file="$4" key_file="$5"
     if ! command -v python3 >/dev/null 2>&1; then
@@ -1315,81 +2065,6 @@ generate_vless_reality_vision() {
     echo "---------- VLESS Reality 节点信息 ----------"
     echo -e "${green}${vless_url}${none}"
     echo "--------------------------------------------"
-}
-
-generate_vless_ws_tls() {
-    local server
-    local server_for_url
-    local client_port
-    local listen_port
-    local host
-    local uuid
-    local ws_path
-    local encoded_ws_path
-    local cert_file
-    local key_file
-    local node_name
-    local vless_url
-
-    if ! command -v xray >/dev/null 2>&1; then
-        warn "未找到 xray 命令，请先选择 1 安装 xray。"
-        return 1
-    fi
-
-    echo
-    echo -e "${yellow}生成 vless+ws+tls 优选节点${none}"
-    echo "----------------------------------------------------------------"
-
-    host=$(read_required "请输入域名（同时作为 server / Host / SNI）: ")
-    client_port=$(read_port "请输入客户端连接端口 [默认 443]: " "443")
-    listen_port=$(read_port "请输入 Xray 监听端口 [默认 8443]: " "8443")
-    echo -e "${yellow}提示: Xray 服务通常以 nobody 用户运行，证书和私钥文件需要允许 Xray 读取。${none}"
-    if confirm_use_wildcard_cert; then
-        if ! select_wildcard_cert; then
-            return 1
-        fi
-        cert_file="$SELECTED_CERT_FILE"
-        key_file="$SELECTED_KEY_FILE"
-        ok "已使用泛域名证书: ${SELECTED_CERT_FILE}"
-        ok "已使用泛域名私钥: ${SELECTED_KEY_FILE}"
-    else
-        cert_file=$(read_existing_file "请输入 TLS 证书文件路径 fullchain: ")
-        key_file=$(read_existing_file "请输入 TLS 私钥文件路径 private key: ")
-    fi
-
-    if [[ "$host" == *:* || "$host" == */* ]]; then
-        warn "Host/SNI 必须是域名，不能包含端口或路径。"
-        return 1
-    fi
-
-    uuid=$(xray uuid)
-    ws_path="/ws"
-    encoded_ws_path=$(url_encode "$ws_path")
-    node_name="VLESS_WS_TLS"
-    server="$host"
-    server_for_url=$(format_server_for_url "$server")
-
-    if [[ -z "$uuid" || -z "$ws_path" ]]; then
-        warn "参数生成失败，请确认 xray 命令可正常执行。"
-        return 1
-    fi
-
-    if ! write_vless_ws_tls_config "$listen_port" "$uuid" "$ws_path" "$cert_file" "$key_file"; then
-        warn "写入 Xray 配置失败。请确认现有配置文件是标准 JSON 格式。"
-        restore_last_config_backup
-        return 1
-    fi
-
-    if ! restart_and_check_xray; then
-        return 1
-    fi
-
-    vless_url="vless://${uuid}@${server_for_url}:${client_port}?encryption=none&security=tls&sni=${host}&fp=chrome&type=ws&host=${host}&path=${encoded_ws_path}#${node_name}"
-
-    echo
-    echo "---------- VLESS WS TLS 节点信息 ----------"
-    echo -e "${green}${vless_url}${none}"
-    echo "-------------------------------------------"
 }
 
 enable_bbr() {
@@ -1527,54 +2202,12 @@ ensure_acme_cron() {
     fi
 }
 
-get_service_restart_command() {
-    local service_name="$1"
-
-    if command -v systemctl >/dev/null 2>&1; then
-        echo "systemctl restart ${service_name}"
-    else
-        echo "service ${service_name} restart"
-    fi
-}
-
-config_uses_cert_file() {
-    local config_file="$1"
-    local cert_file="$2"
-
-    [[ -f "$config_file" ]] || return 1
-    grep -Fq "$cert_file" "$config_file"
-}
-
-build_cert_reload_cmd() {
-    local cert_file="$1"
-    local restart_commands=()
-    local reload_cmd=""
-    local cmd
-
-    if config_uses_cert_file "$XRAY_CONFIG_FILE" "$cert_file"; then
-        restart_commands+=("$(get_service_restart_command xray)")
-    fi
-    if config_uses_cert_file "$HYSTERIA_CONFIG_FILE" "$cert_file"; then
-        restart_commands+=("$(get_service_restart_command hysteria-server)")
-    fi
-
-    for cmd in "${restart_commands[@]}"; do
-        if [[ -n "$reload_cmd" ]]; then
-            reload_cmd+="; "
-        fi
-        reload_cmd+="$cmd"
-    done
-
-    printf '%s' "$reload_cmd"
-}
-
 issue_http_cert() {
     local domain
     local acme_cmd
     local cert_dir="$DOMAIN_CERT_DIR"
     local fullchain_file
     local key_file
-    local reload_cmd
     local install_args=()
 
     if ! ensure_acme_sh; then
@@ -1591,8 +2224,6 @@ issue_http_cert() {
 
     fullchain_file="${cert_dir}/${domain}.fullchain.cer"
     key_file="${cert_dir}/${domain}.key"
-    reload_cmd=$(build_cert_reload_cmd "$fullchain_file")
-
     echo
     echo -e "${yellow}使用 HTTP 验证申请证书: ${domain}${none}"
     echo "请确保该域名已解析到本 VPS，且 80 端口已放行、未被其他服务占用。"
@@ -1617,9 +2248,6 @@ issue_http_cert() {
     install_args=(--install-cert -d "$domain" --ecc \
         --fullchain-file "$fullchain_file" \
         --key-file "$key_file")
-    if [[ -n "$reload_cmd" ]]; then
-        install_args+=(--reloadcmd "$reload_cmd")
-    fi
     if ! "$acme_cmd" "${install_args[@]}"; then
         warn "证书安装失败，已停止当前操作。"
         return 1
@@ -1641,16 +2269,12 @@ issue_http_cert() {
     ok "证书申请并安装成功。"
     echo -e "证书路径: ${cyan}${fullchain_file}${none}"
     echo -e "私钥路径: ${cyan}${key_file}${none}"
-    if [[ -n "$reload_cmd" ]]; then
-        echo "acme.sh 已设置自动续签；续签成功后将自动重启: ${reload_cmd}"
-    else
-        echo "acme.sh 已设置自动续签；未检测到 Xray 或 Hysteria 2 配置使用该证书文件，续签后不会自动重启服务。"
-    fi
+    echo "acme.sh 已设置自动续签；续签时仅更新证书文件，不会自动重启服务。"
 }
 
 issue_cloudflare_cert() {
     local domain base_domain zone_id token zone_name response acme_cmd
-    local cert_dir="$DOMAIN_CERT_DIR" fullchain_file key_file reload_cmd
+    local cert_dir="$DOMAIN_CERT_DIR" fullchain_file key_file
     local install_args=()
 
     if [[ "$EUID" -ne 0 ]]; then
@@ -1712,7 +2336,6 @@ issue_cloudflare_cert() {
 
     fullchain_file="${cert_dir}/${domain}.fullchain.cer"
     key_file="${cert_dir}/${domain}.key"
-    reload_cmd=$(build_cert_reload_cmd "$fullchain_file")
     echo "使用 Cloudflare DNS API 申请证书: $domain (Zone: $zone_name)"
     if ! HOME=/root "$acme_cmd" --set-default-ca --server letsencrypt >/dev/null; then
         unset token
@@ -1738,9 +2361,6 @@ issue_cloudflare_cert() {
     fi
     install_args=(--install-cert -d "$domain" --ecc
         --fullchain-file "$fullchain_file" --key-file "$key_file")
-    if [[ -n "$reload_cmd" ]]; then
-        install_args+=(--reloadcmd "$reload_cmd")
-    fi
     if ! HOME=/root "$acme_cmd" "${install_args[@]}"; then
         warn "证书安装失败；证书已申请，但自动部署尚未设置。"
         return 1
@@ -1756,11 +2376,7 @@ issue_cloudflare_cert() {
     ok "证书已安装，root 用户的 acme.sh 已设置自动续签。"
     echo "证书路径: $fullchain_file"
     echo "私钥路径: $key_file"
-    if [[ -n "$reload_cmd" ]]; then
-        echo "续签并安装成功后自动重启: $reload_cmd"
-    else
-        notice "未检测到服务配置使用该证书；配置服务后可通过证书管理设置续签重启。"
-    fi
+    notice "续签时仅更新证书文件，不会自动重启服务。"
 }
 
 issue_cert_menu() {
@@ -1787,73 +2403,6 @@ list_acme_domains() {
     "$acme_cmd" --list 2>/dev/null | awk 'NR > 1 && $1 != "" {print $1}'
 }
 
-setup_cert_reloadcmd() {
-    local acme_cmd
-    local domains
-    local domain
-    local matched=0
-    local fullchain_file
-    local key_file
-    local reload_cmd
-
-    if ! ensure_acme_sh; then
-        return 1
-    fi
-
-    acme_cmd=$(get_acme_cmd)
-    domains=$(list_acme_domains)
-    if [[ -z "$domains" ]]; then
-        warn "当前没有 acme.sh 证书。"
-        return 1
-    fi
-
-    echo "---------- 当前 acme.sh 证书列表 ----------"
-    "$acme_cmd" --list
-    echo "-------------------------------------------"
-
-    read -rp "请输入要设置续签自动重启的域名: " domain
-    if [[ -z "$domain" ]]; then
-        echo "未设置。"
-        return 1
-    fi
-
-    while IFS= read -r item; do
-        if [[ "$item" == "$domain" ]]; then
-            matched=1
-            break
-        fi
-    done <<< "$domains"
-
-    if [[ "$matched" -ne 1 ]]; then
-        warn "输入的域名不在证书列表中。"
-        return 1
-    fi
-
-    fullchain_file="${DOMAIN_CERT_DIR}/${domain}.fullchain.cer"
-    key_file="${DOMAIN_CERT_DIR}/${domain}.key"
-
-    if [[ ! -f "$fullchain_file" || ! -f "$key_file" ]]; then
-        warn "未找到已安装证书文件: ${fullchain_file} / ${key_file}"
-        return 1
-    fi
-
-    reload_cmd=$(build_cert_reload_cmd "$fullchain_file")
-    if [[ -z "$reload_cmd" ]]; then
-        warn "未检测到 Xray 或 Hysteria 2 配置使用 ${fullchain_file}，未设置自动重启。"
-        return 1
-    fi
-
-    if ! "$acme_cmd" --install-cert -d "$domain" --ecc \
-        --fullchain-file "$fullchain_file" \
-        --key-file "$key_file" \
-        --reloadcmd "$reload_cmd"; then
-        warn "设置 ${domain} 的续签自动重启命令失败。"
-        return 1
-    fi
-
-    ok "已设置 ${domain} 续签后自动重启: ${reload_cmd}"
-}
-
 manage_certs() {
     local choice
     local acme_cmd
@@ -1874,19 +2423,15 @@ manage_certs() {
         echo "-------------------------------------------"
         echo
         echo "请选择证书管理功能:"
-        echo "  1. 为已有证书设置续签后自动重启服务"
-        echo "  2. 删除证书"
-        echo "  3. 返回上级菜单"
-        read -rp "请输入选项 [1-3]: " choice
+        echo "  1. 删除证书"
+        echo "  2. 返回上级菜单"
+        read -rp "请输入选项 [1-2]: " choice
 
         case "$choice" in
         1)
-            setup_cert_reloadcmd
-            ;;
-        2)
             delete_acme_cert
             ;;
-        3)
+        2)
             return
             ;;
         *)
@@ -2005,22 +2550,18 @@ vless_node_menu() {
         echo
         echo "请选择 vless 节点类型:"
         echo "  1. vless+xtls-rprx-vision+reality"
-        echo "  2. vless+ws+tls"
-        echo "  3. vless+xhttp+tls"
-        echo "  4. 返回上级菜单"
-        read -rp "请输入选项 [1-4]: " choice
+        echo "  2. vless+xhttp+tls"
+        echo "  3. 返回上级菜单"
+        read -rp "请输入选项 [1-3]: " choice
 
         case "$choice" in
         1)
             generate_vless_reality_vision
             ;;
         2)
-            generate_vless_ws_tls
-            ;;
-        3)
             generate_vless_xhttp
             ;;
-        4)
+        3)
             return
             ;;
         *)
@@ -2036,13 +2577,15 @@ vless_node_menu() {
 print_menu() {
     echo "请选择功能:"
     echo "  1. 管理 xray"
-    echo "  2. 管理 hysteria 2"
-    echo "  3. 创建 vless 节点"
-    echo "  4. 创建 hysteria 2 节点"
-    echo "  5. 开启 bbr"
-    echo "  6. 更新 vps 系统"
-    echo "  7. 申请域名证书"
-    echo "  8. 管理证书"
+    echo "  2. 管理 mieru"
+    echo "  3. 管理 hysteria 2"
+    echo "  4. 创建 vless 节点"
+    echo "  5. 创建 mieru 节点"
+    echo "  6. 创建 hysteria 2 节点"
+    echo "  7. 开启 bbr"
+    echo "  8. 更新 vps 系统"
+    echo "  9. 申请域名证书"
+    echo "  10. 管理证书"
     echo "  0. 退出"
     echo
 }
@@ -2055,31 +2598,37 @@ main() {
         refresh_status
         print_status
         print_menu
-        read -rp "请输入选项 [0-8]: " choice
+        read -rp "请输入选项 [0-10]: " choice
 
         case "$choice" in
         1)
             manage_xray_menu
             ;;
         2)
-            manage_hysteria2_menu
+            manage_mieru_menu
             ;;
         3)
-            vless_node_menu
+            manage_hysteria2_menu
             ;;
         4)
-            generate_hysteria2_node
+            vless_node_menu
             ;;
         5)
-            enable_bbr
+            generate_mieru_node
             ;;
         6)
-            update_vps_system
+            generate_hysteria2_node
             ;;
         7)
-            issue_cert_menu
+            enable_bbr
             ;;
         8)
+            update_vps_system
+            ;;
+        9)
+            issue_cert_menu
+            ;;
+        10)
             manage_certs
             ;;
         0)
