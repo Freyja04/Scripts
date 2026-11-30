@@ -2,49 +2,38 @@
 // 布尔参数传 true/false或任意值启用，想关闭直接不传这个参数
 
 // nm: true/false 未匹配到地区时是否保留原节点；true 保留（名称前加 🏁、原名不变，编号后再接「」标签），false 过滤
-// clear: 追加过滤词，用英文逗号或中文逗号分隔；未传则只使用默认过滤词
 // dqpx: 指定地区排序顺序，用英文逗号或中文逗号分隔，如 "香港,日本,美国"
 
-//识别倍率标签、保留或过滤高倍率节点、标签节点排序
+//识别倍率标签、标签节点排序
 // bl: true/false 从节点名中识别倍率并追加为倍率标记，如 2×、3×、2.5×
-// nx: true/false 过滤掉高倍率节点
-// blnx: true/false 只保留高倍率节点
 // blgd: true/false 保留节点名中的固定倍率或线路标签，如 2×、IPLC、专线；命中多个时全部保留
 // blpx: true/false 将带倍率或线路标签的特殊节点排到同地区普通节点后面
 
 // 节点重命名
 // flag: true/false 在地区名左侧添加对应旗帜 emoji
-// fgf: 最终节点名各部分之间的分隔符，默认空格
-// sn: 节点序号前的分隔符，默认空格
 
-// in: 指定输入节点名中的地区格式；cn/zh 中文，us/en 英文代码，quan 英文全称，gq/flag 旗帜；未传则自动匹配
-// out: 指定输出节点名中的地区格式，取值同 in
+// in: 指定输入节点名中的地区格式：zh 中文，en 英文代码，quan 英文全称，flag 旗帜；未传则自动匹配
 
 const inArg = $arguments;
 const addflag = inArg.flag || true,
-  nx = inArg.nx || false,
   bl = inArg.bl || false,
   blgd = inArg.blgd || false,
   blpx = inArg.blpx || false,
-  blnx = inArg.blnx || false,
   nm = inArg.nm || false;
 
-const FGF = inArg.fgf == undefined ? " " : decodeURI(inArg.fgf),
-  XHFGF = inArg.sn == undefined ? " " : decodeURI(inArg.sn);
-
 const NMFLAG = "🏁";
-const clearRaw = inArg.clear == undefined ? "" : decodeURI(inArg.clear);
+
+// _subName 为 CF 的节点组：每个节点按优选域名各复制一份，只替换 server
+const PREFERRED_DOMAINS = [
+  "cf.877774.xyz",
+  "cf.0sm.com",
+  "cfip.1323123.xyz",
+  "cnamefuckxxs.yuchen.icu",
+];
 const dqpx = inArg.dqpx == undefined ? "" : decodeURI(inArg.dqpx);
 
-// ------------------ 地区映射与语言选择 ------------------
-const nameMap = {
-    cn: "cn", zh: "cn",
-    us: "us", en: "us",
-    quan: "quan",
-    gq: "gq", flag: "gq",
-  },
-  inname = nameMap[inArg.in] || "",
-  outputName = nameMap[inArg.out] || "";
+// ------------------ 地区格式选择 ------------------
+const inname = inArg.in || "";
 
 // ------------------ 地区对照表（索引一一对应） ------------------
 // prettier-ignore
@@ -62,21 +51,14 @@ const specialRegex = [
   /(\d\.)?\d+×/,                          // 匹配倍率（如 2×、1.5×）
   /IPLC|IEPL|Kern|Pro|Std|Exp|Game|Buy|中转|家宽|专线|anytls|hysteria2|reality|cdn/i,  // 特殊线路及协议类型
 ];
-const protocolSpecialTags = ["「anytls」", "「hysteria2」", "「reality」", "「cdn」"];
+const protocolSpecialTags = ["「hysteria2」", "「reality」", "「anytls」", "「cdn」"];
 
-const defaultNameclear = /(群|邀请|返利|循环|官网|到期|机场|版本|备用|过期|邮箱|工单|余额|失联|邮件|通知|频道|AFF|TOTAL|EXPIRE|EMAIL|Panel)/i;
-const clearWords = splitCommaList(clearRaw);
-const nameclear = clearWords.length
-  ? new RegExp(defaultNameclear.source + "|" + clearWords.map(escapeRegExp).join("|"), "i")
-  : defaultNameclear;
+const nameclear = /(群|邀请|返利|循环|官网|到期|机场|版本|备用|过期|邮箱|工单|余额|失联|邮件|通知|频道|AFF|TOTAL|EXPIRE|EMAIL|Panel)/i;
 
 // prettier-ignore
 const regexArray=[/ˣ²/, /ˣ³/, /ˣ⁴/, /ˣ⁵/, /ˣ⁶/, /ˣ⁷/, /ˣ⁸/, /ˣ⁹/, /ˣ¹⁰/, /ˣ²⁰/, /ˣ³⁰/, /ˣ⁴⁰/, /ˣ⁵⁰/, /IPLC/i, /IEPL/i, /核心/, /高级/, /标准/, /实验/, /游戏|game/i, /购物/, /中转/, /家宽/, /专线/,];
 // prettier-ignore
 const valueArray= [ "2×","3×","4×","5×","6×","7×","8×","9×","10×","20×","30×","40×","50×","「IPLC」","「IEPL」","「Kern」","「Pro」","「Std」","「Exp」","「Game」","「Buy」","「中转」","「家宽」","「专线」"];
-
-const nameblnx = /(高倍|(?!1)2+(x|倍)|ˣ²|ˣ³|ˣ⁴|ˣ⁵|ˣ¹⁰)/i;
-const namenx = /(高倍|(?!1)(0\.|\d)+(x|倍)|ˣ²|ˣ³|ˣ⁴|ˣ⁵|ˣ¹⁰)/i;
 
 const rurekey = {
   GB: /UK/,
@@ -119,33 +101,24 @@ const rurekey = {
 // ========== 2. 可变变量（运行时修改） ==========
 
 function operator(pro) {
+  pro = pro.flatMap((e) =>
+    e._subName === "CF"
+      ? PREFERRED_DOMAINS.map((server) => ({ ...e, server }))
+      : [e]
+  );
+
   const Allmap = {};
-  const outList = getList(outputName);
-  let inputList;
-  if (inname !== "") {
-    inputList = [getList(inname)];
-  } else {
-    inputList = [ZH, FG, QC, EN];
-  }
+  const inputList = inname ? [getList(inname)] : [ZH, FG, QC, EN];
 
   inputList.forEach((arr) => {
     arr.forEach((value, valueIndex) => {
-      Allmap[value] = outList[valueIndex];
+      Allmap[value] = ZH[valueIndex];
     });
   });
   const AMK = Object.entries(Allmap);
   const rureEntries = Object.entries(rurekey);
 
-  if (nx || blnx || nameclear) {
-    pro = pro.filter((res) => {
-      const resname = res.name;
-      const shouldKeep =
-        !nameclear.test(resname) &&
-        !(nx && namenx.test(resname)) &&
-        !(blnx && !nameblnx.test(resname));
-      return shouldKeep;
-    });
-  }
+  pro = pro.filter((res) => !nameclear.test(res.name));
 
   pro.forEach((e) => {
     const FNAME = e._subName;
@@ -184,45 +157,32 @@ function operator(pro) {
       const match = e.name.match(
         /((倍率|X|x|×)\D?((\d{1,3}\.)?\d+)\D?)|((\d{1,3}\.)?\d+)(倍|X|x|×)/
       );
-      if (match) {
-        const rev = match[0].match(/(\d[\d.]*)/)[0];
-        if (rev !== "1") {
-          const newValue = rev + "×";
-          ikey = newValue;
-        }
-      }
+      const rev = match && match[0].match(/(\d[\d.]*)/)[0];
+      if (rev && rev !== "1") ikey = rev + "×";
     }
 
     // 匹配 Allkey 地区
-    const findKey = AMK.find(([regionName]) =>
-      e.name.includes(regionName)
-    );
-    
+    const findKey = AMK.find(([regionName]) => e.name.includes(regionName));
+
     const subName = `${FNAME}`;
-    // 将 ikeys 暂存到节点上，稍后在序号后面追加（多个标签用 FGF 连接）
-    e._ikeys = ikeys.join(FGF);
+    // 将 ikeys 暂存到节点上，稍后在序号后面追加（多个标签用空格连接）
+    e._ikeys = ikeys.join(" ");
     if (findKey?.[1]) {
-      const findKeyValue = findKey[1]; e._region = findKeyValue;
-      let keyover = [],
-        usflag = "";
+      const findKeyValue = findKey[1];
+      e._region = findKeyValue;
+      let usflag = "";
       if (addflag) {
-        const index = outList.indexOf(findKeyValue);
-        if (index !== -1) {
-          usflag = FG[index];
-          usflag = usflag === "🇹🇼" ? "🇨🇳" : usflag;
-        }
+        usflag = FG[ZH.indexOf(findKeyValue)];
+        usflag = usflag === "🇹🇼" ? "🇨🇳" : usflag;
       }
-      keyover = keyover
-        .concat(usflag, subName, findKeyValue, ikey)
-        .filter((k) => k !== "");
-      e.name = keyover.join(FGF);
+      e.name = [usflag, subName, findKeyValue, ikey].filter((k) => k !== "").join(" ");
     } else if (nm) {
       let nmName = e.name;
       tagTexts.forEach((text) => {
         nmName = nmName.replace(text, "");
       });
       nmName = nmName.replace(/\s+/g, " ").trim();
-      e.name = [NMFLAG, FNAME, nmName].filter((k) => k !== "").join(FGF);
+      e.name = [NMFLAG, FNAME, nmName].filter((k) => k !== "").join(" ");
     } else {
       e.name = null;
     }
@@ -250,18 +210,12 @@ function getProtocolTag(node) {
 
 // getList: 按地区格式返回对应的地区名称表
 // prettier-ignore
-function getList(arg) { switch (arg) { case 'us': return EN; case 'gq': return FG; case 'quan': return QC; default: return ZH; }}
-
-// escapeRegExp: 将 clear 传入的普通文本转成安全的正则文本
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+function getList(arg) { switch (arg) { case 'en': return EN; case 'flag': return FG; case 'quan': return QC; default: return ZH; }}
 
 // splitCommaList: 统一按英文逗号或中文逗号拆分参数
-function splitCommaList(text, keepEmpty) {
+function splitCommaList(text) {
   if (!text) return [];
-  var parts = String(text).split(/[,，]/).map(function(part) { return part.trim(); });
-  return keepEmpty ? parts : parts.filter(Boolean);
+  return String(text).split(/[,，]/).map(function(part) { return part.trim(); }).filter(Boolean);
 }
 
 // sortAndNumber: 统一处理 dqpx 排序、blpx 特殊节点后置和同名节点编号
@@ -315,7 +269,7 @@ function sortSpecialLast(nodes) {
   var normal = [], special = [];
   for (var i = 0; i < nodes.length; i++) {
     var node = nodes[i];
-    var name = node._ikeys ? node.name + FGF + node._ikeys : node.name;
+    var name = node._ikeys ? node.name + " " + node._ikeys : node.name;
     var idx = specialRegex.findIndex(function(regex) { return regex.test(name); });
     var protoIdx = protocolSpecialTags.findIndex(function(tag) { return name.indexOf(tag) !== -1; });
     idx === -1
@@ -341,9 +295,9 @@ function numberSameName(pro) {
       groups.push(groupMap[node.name]);
     }
     var group = groupMap[node.name];
-    var item = { ...node, name: node.name + XHFGF + (++group.count).toString().padStart(2, "0") };
+    var item = { ...node, name: node.name + " " + (++group.count).toString().padStart(2, "0") };
     if (item._ikeys) {
-      item.name += FGF + item._ikeys;
+      item.name += " " + item._ikeys;
       delete item._ikeys;
     }
     group.items.push(item);
