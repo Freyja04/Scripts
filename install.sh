@@ -292,6 +292,18 @@ generate_random_hex() {
     fi
 }
 
+generate_base64_key() {
+    local bytes="$1"
+
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -base64 "$bytes" | tr -d '\r\n'
+    elif command -v base64 >/dev/null 2>&1; then
+        head -c "$bytes" /dev/urandom | base64 | tr -d '\r\n'
+    else
+        return 1
+    fi
+}
+
 get_public_ipv4() {
     curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null
 }
@@ -2003,6 +2015,186 @@ generate_vless_xhttp() {
     vless_url="vless://${uuid}@${domain}:${port}?encryption=none&security=tls&sni=${domain}&type=xhttp&path=$(url_encode "$path")&mode=auto#VLESS_XHTTP"
     echo; echo "---------- VLESS XHTTP 节点信息 ----------"; echo -e "${green}${vless_url}${none}"; echo "-------------------------------------------"
 }
+
+write_ss2022_config() {
+    local port="$1"
+    local ss_key="$2"
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        warn "未找到 python3，正在安装 python3。"
+        if ! sudo apt update; then
+            warn "更新软件包索引失败，已停止当前操作。"
+            return 1
+        fi
+        if ! sudo apt install -y python3; then
+            warn "安装 python3 失败，已停止当前操作。"
+            return 1
+        fi
+    fi
+
+    if [[ -f "$XRAY_CONFIG_FILE" ]]; then
+        LAST_CONFIG_BACKUP="${XRAY_CONFIG_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+        if ! cp "$XRAY_CONFIG_FILE" "$LAST_CONFIG_BACKUP"; then
+            warn "备份 Xray 配置失败，已停止当前操作。"
+            return 1
+        fi
+    else
+        LAST_CONFIG_BACKUP=""
+    fi
+
+    if ! mkdir -p "$(dirname "$XRAY_CONFIG_FILE")"; then
+        warn "创建 Xray 配置目录失败，已停止当前操作。"
+        return 1
+    fi
+
+    XRAY_CONFIG_FILE="$XRAY_CONFIG_FILE" \
+    XRAY_SS2022_PORT="$port" \
+    XRAY_SS2022_KEY="$ss_key" \
+    python3 <<'PY'
+import json
+import os
+from pathlib import Path
+
+config_file = Path(os.environ["XRAY_CONFIG_FILE"])
+node_tag = "ss2022"
+legacy_tag = "socks5"
+port = int(os.environ["XRAY_SS2022_PORT"])
+
+default_config = {
+    "log": {
+        "access": "/var/log/xray/access.log",
+        "error": "/var/log/xray/error.log",
+        "loglevel": "warning",
+    },
+    "inbounds": [],
+    "outbounds": [
+        {"tag": "direct", "protocol": "freedom"},
+        {"tag": "block", "protocol": "blackhole"},
+    ],
+    "routing": {
+        "domainStrategy": "IPIfNonMatch",
+        "rules": [
+            {
+                "type": "field",
+                "ip": ["geoip:private"],
+                "outboundTag": "block",
+            }
+        ],
+    },
+}
+
+if config_file.exists() and config_file.stat().st_size > 0:
+    with config_file.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+else:
+    config = default_config
+
+if not isinstance(config, dict):
+    raise ValueError("Xray 配置根节点必须是 JSON 对象")
+
+config.setdefault("log", default_config["log"])
+config.setdefault("outbounds", default_config["outbounds"])
+config.setdefault("routing", default_config["routing"])
+
+inbounds = config.setdefault("inbounds", [])
+if not isinstance(inbounds, list):
+    raise ValueError("inbounds 必须是数组")
+
+clean_inbounds = []
+for existing in inbounds:
+    if not isinstance(existing, dict):
+        clean_inbounds.append(existing)
+        continue
+    if existing.get("tag") == node_tag:
+        continue
+    if existing.get("tag") == legacy_tag and existing.get("port") == port:
+        continue
+    if existing.get("port") == port:
+        raise ValueError(f"端口 {port} 已被其他 Xray 入站占用")
+    clean_inbounds.append(existing)
+inbounds = clean_inbounds
+
+inbound = {
+    "tag": node_tag,
+    "listen": "0.0.0.0",
+    "port": port,
+    "protocol": "shadowsocks",
+    "settings": {
+        "method": "2022-blake3-aes-256-gcm",
+        "password": os.environ["XRAY_SS2022_KEY"],
+        "network": "tcp,udp",
+    },
+}
+
+for index, existing in enumerate(inbounds):
+    if isinstance(existing, dict) and existing.get("tag") == node_tag:
+        inbounds[index] = inbound
+        break
+else:
+    inbounds.append(inbound)
+
+config["inbounds"] = inbounds
+
+with config_file.open("w", encoding="utf-8") as f:
+    json.dump(config, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+}
+
+generate_ss2022_node() {
+    local server
+    local server_for_url
+    local port=8443
+    local method="2022-blake3-aes-256-gcm"
+    local ss_key
+    local ss_url
+
+    if ! command -v xray >/dev/null 2>&1; then
+        warn "未找到 xray 命令，请先选择 1 安装 xray。"
+        return 1
+    fi
+
+    echo
+    echo -e "${yellow}创建 Shadowsocks 2022 节点${none}"
+    echo "----------------------------------------------------------------"
+
+    server=$(read_required "请输入 server 节点地址（域名或 IP）: ")
+    if [[ "$server" == *[[:space:]]* || "$server" == *"/"* || "$server" == *"?"* || "$server" == *"#"* || "$server" == *"@"* ]]; then
+        warn "节点地址格式不正确。"
+        return 1
+    fi
+    if [[ "$server" == *:* && ! "$server" =~ ^[0-9A-Fa-f:]+$ ]]; then
+        warn "节点地址格式不正确。"
+        return 1
+    fi
+
+    ss_key=$(generate_base64_key 32)
+    if [[ ! "$ss_key" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        warn "生成 Shadowsocks 2022 密钥失败，已停止当前操作。"
+        return 1
+    fi
+
+    if ! write_ss2022_config "$port" "$ss_key"; then
+        warn "写入 Xray 配置失败。请确认现有配置文件是标准 JSON 格式。"
+        [[ -n "$LAST_CONFIG_BACKUP" ]] && restore_last_config_backup
+        return 1
+    fi
+
+    if ! restart_and_check_xray; then
+        return 1
+    fi
+
+    server_for_url=$(format_server_for_url "$server")
+    ss_url="ss://$(url_encode "$method"):$(url_encode "$ss_key")@${server_for_url}:${port}#SS2022"
+
+    echo
+    echo "---------- Shadowsocks 2022 节点信息 ----------"
+    echo -e "${green}${ss_url}${none}"
+    echo "加密方式: ${method}"
+    echo "UDP: 开启"
+    echo "-----------------------------------------------"
+}
+
 generate_vless_reality_vision() {
     local server
     local server_for_url
@@ -2580,12 +2772,13 @@ print_menu() {
     echo "  2. 管理 mieru"
     echo "  3. 管理 hysteria 2"
     echo "  4. 创建 vless 节点"
-    echo "  5. 创建 mieru 节点"
-    echo "  6. 创建 hysteria 2 节点"
-    echo "  7. 开启 bbr"
-    echo "  8. 更新 vps 系统"
-    echo "  9. 申请域名证书"
-    echo "  10. 管理证书"
+    echo "  5. 创建 Shadowsocks 2022 节点"
+    echo "  6. 创建 mieru 节点"
+    echo "  7. 创建 hysteria 2 节点"
+    echo "  8. 开启 bbr"
+    echo "  9. 更新 vps 系统"
+    echo "  10. 申请域名证书"
+    echo "  11. 管理证书"
     echo "  0. 退出"
     echo
 }
@@ -2593,12 +2786,20 @@ print_menu() {
 main() {
     local choice
 
+    if [[ $EUID -ne 0 ]]; then
+        if [[ ! -f "$0" ]]; then
+            echo "请以 root 用户运行此脚本。"
+            exit 1
+        fi
+        exec sudo -- "$0" "$@"
+    fi
+
     while :; do
         print_logo
         refresh_status
         print_status
         print_menu
-        read -rp "请输入选项 [0-10]: " choice
+        read -rp "请输入选项 [0-11]: " choice
 
         case "$choice" in
         1)
@@ -2614,21 +2815,24 @@ main() {
             vless_node_menu
             ;;
         5)
-            generate_mieru_node
+            generate_ss2022_node
             ;;
         6)
-            generate_hysteria2_node
+            generate_mieru_node
             ;;
         7)
-            enable_bbr
+            generate_hysteria2_node
             ;;
         8)
-            update_vps_system
+            enable_bbr
             ;;
         9)
-            issue_cert_menu
+            update_vps_system
             ;;
         10)
+            issue_cert_menu
+            ;;
+        11)
             manage_certs
             ;;
         0)

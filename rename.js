@@ -49,9 +49,9 @@ const QC = ['Hong Kong','Macao','Taiwan','Japan','Korea','Singapore','United Sta
 
 const specialRegex = [
   /(\d\.)?\d+×/,                          // 匹配倍率（如 2×、1.5×）
-  /IPLC|IEPL|Kern|Pro|Std|Exp|Game|Buy|中转|家宽|专线|anytls|hysteria2|reality|cdn/i,  // 特殊线路及协议类型
+  /IPLC|IEPL|Kern|Pro|Std|Exp|Game|Buy|中转|家宽|专线|anytls|hy2|ss2022|reality|cdn/i,  // 特殊线路及协议类型
 ];
-const protocolSpecialTags = ["「hysteria2」", "「reality」", "「anytls」", "「cdn」"];
+const protocolSpecialTags = ["「hy2」", "「ss2022」", "「reality」", "「anytls」", "「cdn」"];
 
 const nameclear = /(群|邀请|返利|循环|官网|到期|机场|版本|备用|过期|邮箱|工单|余额|失联|邮件|通知|频道|AFF|TOTAL|EXPIRE|EMAIL|Panel)/i;
 
@@ -196,9 +196,13 @@ function operator(pro) {
 function getProtocolTag(node) {
   const type = String(node.type || "").toLowerCase();
   const network = String(node.network || "").toLowerCase();
+  const cipher = String(node.cipher || node.method || node.encryption || "").toLowerCase();
 
   if (type === "anytls") return "「anytls」";
-  if (type === "hysteria2") return "「hysteria2」";
+  if (type === "hysteria2") return "「hy2」";
+  if (type === "ss2022" || /2022-blake3-(aes-(128|256)-gcm|chacha20-poly1305)/.test(cipher)) {
+    return "「ss2022」";
+  }
   if (type === "vless-reality" || (type === "vless" && node["reality-opts"])) {
     return "「reality」";
   }

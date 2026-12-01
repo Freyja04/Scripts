@@ -22,6 +22,8 @@ SERVICE_BACKUP="${SERVICE_FILE}.sb.bak"
 SERVICE_USER="sing-box"
 SERVICE_GROUP="sing-box"
 ACME_ROOT="${STATE_DIR}/acme"
+LOG_FILE="/var/log/sing-box.log"
+LOGROTATE_FILE="/etc/logrotate.d/sing-box"
 DNS_PROPAGATION_TIMEOUT=120
 DNS_INITIAL_DELAY=5
 DNS_POLL_INTERVAL=3
@@ -488,10 +490,11 @@ ensure_default_config() {
     [[ -f "$CONFIG_FILE" ]] && return 0
 
     temp_config=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.config.XXXXXX") || return 1
-    cat >"$temp_config" <<'EOF'
+    cat >"$temp_config" <<EOF
 {
   "log": {
     "level": "info",
+    "output": "${LOG_FILE}",
     "timestamp": true
   },
   "inbounds": [],
@@ -534,10 +537,55 @@ ensure_config_access() {
     fi
 }
 
+ensure_log_setup() {
+    local temp_rotate
+
+    if [[ ! -e "$LOG_FILE" ]]; then
+        if ! run_as_root install -m 0640 -o "$SERVICE_USER" -g "$SERVICE_GROUP" \
+            /dev/null "$LOG_FILE"; then
+            warn "创建日志文件失败：${LOG_FILE}"
+            return 1
+        fi
+    fi
+    if ! run_as_root chown "$SERVICE_USER:$SERVICE_GROUP" "$LOG_FILE"; then
+        warn "无法设置日志文件所有者：${LOG_FILE}"
+        return 1
+    fi
+    if ! run_as_root chmod 0640 "$LOG_FILE"; then
+        warn "无法设置日志文件权限：${LOG_FILE}"
+        return 1
+    fi
+
+    temp_rotate=$(mktemp "${TMPDIR:-/tmp}/${SERVICE_NAME}.logrotate.XXXXXX") || return 1
+    cat >"$temp_rotate" <<EOF
+${LOG_FILE} {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su ${SERVICE_USER} ${SERVICE_GROUP}
+}
+EOF
+    if ! run_as_root install -m 0644 -o root -g root -- "$temp_rotate" "$LOGROTATE_FILE"; then
+        rm -f -- "$temp_rotate"
+        warn "写入 logrotate 配置失败：${LOGROTATE_FILE}"
+        return 1
+    fi
+    rm -f -- "$temp_rotate"
+
+    if ! command -v logrotate >/dev/null 2>&1; then
+        warn "系统未安装 logrotate，${LOG_FILE} 暂时不会自动轮转。"
+    fi
+}
+
 ensure_config_ready() {
     ensure_service_account || return 1
     ensure_default_config || return 1
     ensure_config_access || return 1
+    ensure_log_setup || return 1
 }
 
 install_service_unit() {
@@ -568,7 +616,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=${STATE_DIR}
+ReadWritePaths=${STATE_DIR} ${LOG_FILE}
 
 [Install]
 WantedBy=multi-user.target
