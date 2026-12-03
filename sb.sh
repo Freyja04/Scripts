@@ -24,6 +24,10 @@ SERVICE_GROUP="sing-box"
 ACME_ROOT="${STATE_DIR}/acme"
 LOG_FILE="/var/log/sing-box.log"
 LOGROTATE_FILE="/etc/logrotate.d/sing-box"
+HY2_PORT_HOP_RANGE="20000-40000"
+HY2_PORT_HOP_SERVICE="sing-box-hy2-hop"
+HY2_PORT_HOP_SERVICE_FILE="/etc/systemd/system/${HY2_PORT_HOP_SERVICE}.service"
+HY2_PORT_HOP_HELPER="/usr/local/lib/${APP_NAME}/hy2-port-hop.sh"
 DNS_PROPAGATION_TIMEOUT=120
 DNS_INITIAL_DELAY=5
 DNS_POLL_INTERVAL=3
@@ -50,6 +54,10 @@ SELECTED_CERT_TAG=""
 SELECTED_CERT_BASE=""
 LAST_CONFIG_BACKUP=""
 LAST_PUBLIC_IPV4=""
+NODE_STATE_BACKUP=""
+NODE_STATE_BACKUP_ABSENT=0
+NODE_EDIT_CONFIG_SNAPSHOT=""
+NODE_EDIT_SERVICE_WAS_ACTIVE=0
 TLS_NODE_DOMAIN=""
 TLS_NODE_CERT_TAG=""
 TLS_NODE_CERT_BASE=""
@@ -61,6 +69,9 @@ TLS_NODE_PROXIED="no"
 TLS_NODE_ORIGIN_PORT=""
 TLS_NODE_TAG=""
 SELECTED_NODE_TAG=""
+SELECTED_NODE_KIND=""
+SELECTED_NODE_PORT=""
+SELECTED_NODE_NETWORK=""
 
 cleanup_work_dir() {
     [[ -n "$WORK_DIR" ]] || return 0
@@ -68,8 +79,20 @@ cleanup_work_dir() {
     WORK_DIR=""
 }
 
+clear_node_state_backup() {
+    if [[ -n "$NODE_STATE_BACKUP" ]]; then
+        rm -f -- "$NODE_STATE_BACKUP"
+    fi
+    NODE_STATE_BACKUP=""
+    NODE_STATE_BACKUP_ABSENT=0
+}
+
 cleanup() {
     cleanup_work_dir
+    clear_node_state_backup
+    if [[ -n "$NODE_EDIT_CONFIG_SNAPSHOT" ]]; then
+        rm -f -- "$NODE_EDIT_CONFIG_SNAPSHOT"
+    fi
     if [[ -n "$SB_TEMP_DIR" && -d "$SB_TEMP_DIR" ]]; then
         rm -rf -- "$SB_TEMP_DIR"
     fi
@@ -125,6 +148,28 @@ answer_is_no() {
     esac
 }
 
+confirm_service_restart() {
+    local action="$1"
+    local answer
+
+    is_service_active || return 0
+    read -rp "${action}需要重启 ${APP_NAME} 服务才能生效，是否继续? [Y/n]: " answer || answer="y"
+    if ! answer_is_yes_or_empty "$answer"; then
+        notice "已取消，未修改配置。"
+        return 1
+    fi
+}
+
+confirm_service_start() {
+    local answer
+
+    read -rp "是否立即启动 ${APP_NAME} 服务? [Y/n]: " answer || answer="y"
+    if ! answer_is_yes_or_empty "$answer"; then
+        notice "已跳过启动，服务保持停止状态。"
+        return 1
+    fi
+}
+
 ensure_temp_dir() {
     [[ -n "$SB_TEMP_DIR" && -d "$SB_TEMP_DIR" ]] && return 0
     SB_TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sb.sh.XXXXXX") || return 1
@@ -138,6 +183,48 @@ run_as_root() {
     else
         sudo "$@"
     fi
+}
+
+backup_node_state() {
+    local backup
+
+    clear_node_state_backup
+    backup=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.nodes.XXXXXX") || return 1
+    NODE_STATE_BACKUP="$backup"
+    NODE_STATE_BACKUP_ABSENT=0
+    if [[ ! -f "$NODE_STATE_FILE" ]]; then
+        NODE_STATE_BACKUP_ABSENT=1
+        return 0
+    fi
+    if ! run_as_root cp -- "$NODE_STATE_FILE" "$backup"; then
+        rm -f -- "$backup"
+        NODE_STATE_BACKUP=""
+        return 1
+    fi
+    if ! chmod 0600 "$backup"; then
+        rm -f -- "$backup"
+        NODE_STATE_BACKUP=""
+        return 1
+    fi
+}
+
+restore_node_state_backup() {
+    [[ -n "$NODE_STATE_BACKUP" ]] || return 1
+    if [[ "$NODE_STATE_BACKUP_ABSENT" -eq 1 ]]; then
+        run_as_root rm -f -- "$NODE_STATE_FILE"
+        return
+    fi
+    run_as_root install -m 0600 -o root -g root \
+        -- "$NODE_STATE_BACKUP" "$NODE_STATE_FILE"
+}
+
+restore_failed_tls_state() {
+    if [[ -n "${TLS_NODE_PREVIOUS_DOMAIN:-}" ]] ||
+        node_state_tool get-field "${TLS_NODE_TAG:-}" "domain" >/dev/null 2>&1; then
+        restore_node_state_backup ||
+            warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+    fi
+    clear_node_state_backup
 }
 
 require_root() {
@@ -1123,6 +1210,16 @@ def provider_by_tag(config, tag):
     fail(f"未找到证书组：{tag}")
 
 
+def inbound_by_tag(config, tag):
+    inbounds = config.get("inbounds", [])
+    if not isinstance(inbounds, list):
+        fail("inbounds 必须是数组")
+    for inbound in inbounds:
+        if isinstance(inbound, dict) and inbound.get("tag") == tag:
+            return inbound
+    fail(f"未找到节点：{tag}")
+
+
 def provider_base(provider):
     domains = provider.get("domain", [])
     if not isinstance(domains, list) or not domains:
@@ -1247,6 +1344,140 @@ elif action == "list-inbounds":
                 inbound_provider(inbound),
                 sep="\t",
             )
+elif action == "list-modifiable-nodes":
+    config = load_config()
+    inbounds = config.get("inbounds", [])
+    if isinstance(inbounds, list):
+        for inbound in inbounds:
+            if not isinstance(inbound, dict):
+                continue
+            inbound_type = str(inbound.get("type", "")).lower()
+            kind = ""
+            detail = ""
+            if inbound_type == "hysteria2":
+                kind = "hysteria2"
+                obfs = inbound.get("obfs")
+                if isinstance(obfs, dict) and obfs.get("type"):
+                    detail = str(obfs.get("type"))
+                else:
+                    detail = "关闭"
+            elif inbound_type == "vless":
+                tls = inbound.get("tls")
+                reality = tls.get("reality") if isinstance(tls, dict) else None
+                if isinstance(reality, dict) and reality.get("enabled") is True:
+                    kind = "reality"
+                    handshake = reality.get("handshake")
+                    if isinstance(handshake, dict):
+                        detail = str(handshake.get("server", ""))
+            if not kind:
+                continue
+            print(
+                str(inbound.get("tag", "")),
+                inbound_type,
+                str(inbound.get("listen_port", "")),
+                inbound_network(inbound),
+                kind,
+                detail,
+                sep="\t",
+            )
+elif action == "reality-info":
+    config = load_config()
+    inbound = inbound_by_tag(config, args[0])
+    if str(inbound.get("type", "")).lower() != "vless":
+        fail("节点不是 VLESS 类型")
+    tls = inbound.get("tls")
+    reality = tls.get("reality") if isinstance(tls, dict) else None
+    handshake = reality.get("handshake") if isinstance(reality, dict) else None
+    if not isinstance(handshake, dict) or reality.get("enabled") is not True:
+        fail("节点未启用 Reality")
+    print(
+        str(handshake.get("server", "")),
+        str(handshake.get("server_port", 443)),
+        sep="\t",
+    )
+elif action == "update-reality-domain":
+    config = load_config()
+    tag, domain = args[:2]
+    inbound = inbound_by_tag(config, tag)
+    if str(inbound.get("type", "")).lower() != "vless":
+        fail("节点不是 VLESS 类型")
+    tls = inbound.get("tls")
+    reality = tls.get("reality") if isinstance(tls, dict) else None
+    handshake = reality.get("handshake") if isinstance(reality, dict) else None
+    if not isinstance(handshake, dict) or reality.get("enabled") is not True:
+        fail("节点未启用 Reality")
+    if not domain:
+        fail("握手域名不能为空")
+    tls["server_name"] = domain
+    handshake["server"] = domain
+    try:
+        write_config(config)
+    except Exception as exc:
+        fail(f"写入配置失败：{exc}")
+elif action == "hysteria2-obfs-info":
+    config = load_config()
+    inbound = inbound_by_tag(config, args[0])
+    if str(inbound.get("type", "")).lower() != "hysteria2":
+        fail("节点不是 Hysteria2 类型")
+    obfs = inbound.get("obfs")
+    if (
+        isinstance(obfs, dict)
+        and obfs.get("type")
+        and obfs.get("password")
+    ):
+        print("yes", str(obfs.get("type")), str(obfs.get("password")), sep="\t")
+    else:
+        print("no", "", "", sep="\t")
+elif action == "update-hysteria2-obfs":
+    config = load_config()
+    tag, mode, requested_type, requested_password = args[:4]
+    inbound = inbound_by_tag(config, tag)
+    if str(inbound.get("type", "")).lower() != "hysteria2":
+        fail("节点不是 Hysteria2 类型")
+    if requested_type and requested_type not in {"salamander", "gecko"}:
+        fail(f"不支持的 Hysteria2 混淆类型：{requested_type}")
+    obfs = inbound.get("obfs")
+    existing = obfs if isinstance(obfs, dict) else {}
+    existing_type = str(existing.get("type", ""))
+    existing_password = str(existing.get("password", ""))
+
+    if mode == "enable":
+        if existing_type and existing_password:
+            fail("Hysteria2 混淆已经启用")
+        if not requested_type or not requested_password:
+            fail("启用混淆需要类型和密码")
+        inbound["obfs"] = {
+            "type": requested_type,
+            "password": requested_password,
+        }
+    elif mode == "type":
+        if not existing_type or not existing_password:
+            fail("Hysteria2 混淆尚未启用")
+        if not requested_type:
+            fail("混淆类型不能为空")
+        inbound["obfs"] = {
+            **existing,
+            "type": requested_type,
+            "password": existing_password,
+        }
+    elif mode == "rotate":
+        if not existing_type or not existing_password:
+            fail("Hysteria2 混淆尚未启用")
+        if not requested_password:
+            fail("新的混淆密码不能为空")
+        inbound["obfs"] = {
+            **existing,
+            "type": existing_type,
+            "password": requested_password,
+        }
+    elif mode == "disable":
+        inbound.pop("obfs", None)
+    else:
+        fail(f"未知 Hysteria2 混淆操作：{mode}")
+    try:
+        write_config(config)
+    except Exception as exc:
+        fail(f"写入配置失败：{exc}")
 elif action == "inbound-info":
     config = load_config()
     tag = args[0]
@@ -1511,6 +1742,187 @@ elif action == "list-pending":
         )
 else:
     fail(f"未知节点状态操作：{action}")
+PY
+}
+
+prepare_modified_node_state() {
+    local tag="$1"
+    local kind="$2"
+    local patch_file="$3"
+    local hop_enabled="${4:-}"
+    local hop_range="${5:-}"
+
+    run_as_root python3 - \
+        "$NODE_STATE_FILE" "$CONFIG_FILE" "$tag" "$kind" "$patch_file" \
+        "$hop_enabled" "$hop_range" <<'PY'
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+state_path = Path(sys.argv[1])
+config_path = Path(sys.argv[2])
+tag = sys.argv[3]
+kind = sys.argv[4]
+patch_path = Path(sys.argv[5])
+hop_enabled_arg = sys.argv[6].lower()
+hop_range_arg = sys.argv[7]
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def load_json(path, label):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        fail(f"读取{label}失败：{exc}")
+    if not isinstance(value, dict):
+        fail(f"{label}根节点必须是 JSON 对象")
+    return value
+
+
+def find_inbound(config):
+    inbounds = config.get("inbounds", [])
+    if not isinstance(inbounds, list):
+        fail("inbounds 必须是数组")
+    for inbound in inbounds:
+        if isinstance(inbound, dict) and inbound.get("tag") == tag:
+            return inbound
+    fail(f"未找到节点：{tag}")
+
+
+def replace_query_value(params, name, value):
+    result = []
+    replaced = False
+    for key, current_value in params:
+        if key == name:
+            if not replaced:
+                result.append((key, value))
+                replaced = True
+            continue
+        result.append((key, current_value))
+    if not replaced:
+        result.append((name, value))
+    return result
+
+
+def replace_netloc_port(netloc, port_spec):
+    userinfo, separator, host_port = netloc.rpartition("@")
+    if not separator:
+        userinfo = ""
+        host_port = netloc
+    if host_port.startswith("["):
+        closing_bracket = host_port.find("]")
+        if closing_bracket < 0:
+            fail("节点 URI 的 IPv6 地址格式无效")
+        host = host_port[: closing_bracket + 1]
+    else:
+        host = host_port.rsplit(":", 1)[0] if ":" in host_port else host_port
+    if separator:
+        return f"{userinfo}@{host}:{port_spec}"
+    return f"{host}:{port_spec}"
+
+
+state = load_json(state_path, "节点状态")
+nodes = state.get("nodes", {})
+node = nodes.get(tag) if isinstance(nodes, dict) else None
+if not isinstance(node, dict):
+    fail(f"节点状态不存在：{tag}")
+uri = str(node.get("uri", ""))
+if not uri:
+    fail(f"节点 {tag} 没有保存分享 URI")
+
+config = load_json(config_path, "配置")
+inbound = find_inbound(config)
+parts = urlsplit(uri)
+params = parse_qsl(parts.query, keep_blank_values=True)
+netloc = parts.netloc
+patch = {}
+
+if kind == "reality":
+    if parts.scheme != "vless":
+        fail(f"节点 {tag} 保存的 URI 不是 VLESS URI")
+    tls = inbound.get("tls")
+    reality = tls.get("reality") if isinstance(tls, dict) else None
+    handshake = reality.get("handshake") if isinstance(reality, dict) else None
+    if not isinstance(handshake, dict):
+        fail("配置中没有 Reality 握手信息")
+    domain = str(handshake.get("server", ""))
+    if not domain:
+        fail("Reality 握手域名为空")
+    params = replace_query_value(params, "sni", domain)
+    patch["reality_handshake_domain"] = domain
+elif kind == "hysteria2":
+    if parts.scheme != "hysteria2":
+        fail(f"节点 {tag} 保存的 URI 不是 Hysteria2 URI")
+    obfs = inbound.get("obfs")
+    hop_enabled = node.get("port_hopping_enabled") is True
+    hop_range = str(node.get("port_hopping_range", ""))
+    if hop_enabled_arg in {"yes", "true", "1"}:
+        hop_enabled = True
+    elif hop_enabled_arg in {"no", "false", "0"}:
+        hop_enabled = False
+    if hop_enabled_arg in {"yes", "true", "1", "no", "false", "0"}:
+        hop_range = hop_range_arg if hop_enabled else ""
+    if hop_enabled and not hop_range:
+        fail("端口跳跃范围为空")
+    base_port = str(node.get("port", ""))
+    if not hop_enabled and not base_port:
+        fail(f"节点 {tag} 没有保存监听端口")
+    netloc = replace_netloc_port(
+        parts.netloc, hop_range if hop_enabled else base_port
+    )
+    if isinstance(obfs, dict) and obfs.get("type") and obfs.get("password"):
+        obfs_type = str(obfs.get("type"))
+        obfs_password = str(obfs.get("password"))
+        params = replace_query_value(params, "obfs", obfs_type)
+        params = replace_query_value(params, "obfs-password", obfs_password)
+        patch.update(
+            {
+                "obfs_enabled": True,
+                "obfs_type": obfs_type,
+                "obfs_password": obfs_password,
+            }
+        )
+    else:
+        params = [
+            (key, value)
+            for key, value in params
+            if key not in {"obfs", "obfs-password"}
+        ]
+        patch.update(
+            {
+                "obfs_enabled": False,
+                "obfs_type": "",
+                "obfs_password": "",
+            }
+        )
+    patch.update(
+        {
+            "port_hopping_enabled": hop_enabled,
+            "port_hopping_range": hop_range,
+        }
+    )
+else:
+    fail(f"未知节点修改类型：{kind}")
+
+patch["uri"] = urlunsplit(
+    (parts.scheme, netloc, parts.path, urlencode(params), parts.fragment)
+)
+patch["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+try:
+    with patch_path.open("w", encoding="utf-8") as output:
+        json.dump(patch, output, ensure_ascii=False, indent=2)
+        output.write("\n")
+    os.chmod(patch_path, 0o600)
+except Exception as exc:
+    fail(f"生成节点状态更新失败：{exc}")
 PY
 }
 
@@ -1888,6 +2300,11 @@ start_and_verify_service() {
         warn "设置 ${SERVICE_NAME} 开机自启失败。"
         return 1
     fi
+    if is_service_active; then
+        confirm_service_restart "安装" || return 0
+    else
+        confirm_service_start || return 0
+    fi
     if ! run_as_root systemctl restart "$SERVICE_NAME"; then
         warn "${SERVICE_NAME} 启动失败。"
         show_service_failure
@@ -1955,7 +2372,12 @@ install_sing_box() {
         return 1
     fi
 
-    ok "${APP_NAME} ${DOWNLOADED_VERSION} 安装完成，服务已启动。"
+    if is_service_active; then
+        ok "${APP_NAME} ${DOWNLOADED_VERSION} 安装完成，服务已启动。"
+    else
+        ok "${APP_NAME} ${DOWNLOADED_VERSION} 安装完成。"
+        notice "服务当前处于停止状态，可稍后手动启动。"
+    fi
 }
 
 restore_backup_binary() {
@@ -2013,12 +2435,14 @@ update_sing_box() {
         warn "配置文件校验失败，已取消更新。"
         return 1
     fi
-    if ! install_service_unit; then
-        return 1
-    fi
-
     if is_service_active; then
         was_active=1
+    fi
+    if [[ "$was_active" -eq 1 ]]; then
+        confirm_service_restart "更新程序" || return 0
+    fi
+    if ! install_service_unit; then
+        return 1
     fi
 
     if ! run_as_root cp -p -- "$SING_BOX_BIN" "$SING_BOX_BACKUP"; then
@@ -2358,8 +2782,10 @@ add_certificate_group() {
     local existing_token=""
     local tag
     local existing_tag=""
+    local existing_references=""
     local data_directory
     local patch_file
+    local restart_needed=0
     echo
     echo -e "${yellow}添加或更新泛域名证书组${none}"
     echo "----------------------------------------------------------------"
@@ -2398,6 +2824,9 @@ add_certificate_group() {
         tag="$existing_tag"
         existing_email=$(config_tool cert-email "$tag" 2>/dev/null || true)
         existing_token=$(config_tool cert-token "$tag" 2>/dev/null || true)
+        existing_references=$(config_tool list-certs 2>/dev/null |
+            awk -F '\t' -v tag="$tag" '$1 == tag { print $5; exit }')
+        [[ -n "$existing_references" ]] && restart_needed=1
         token_hint="（留空保留现有 Token）"
         notice "检测到现有证书组 ${tag}，将更新该证书组。"
     else
@@ -2426,6 +2855,9 @@ add_certificate_group() {
     if ! is_valid_email "$email"; then
         warn "ACME 邮箱格式无效。"
         return 1
+    fi
+    if [[ "$restart_needed" -eq 1 ]]; then
+        confirm_service_restart "更新证书组" || return 1
     fi
 
     notice "正在验证 Cloudflare Zone 和 API Token..."
@@ -2482,7 +2914,7 @@ EOF
         return 1
     fi
 
-    if is_service_active; then
+    if [[ "$restart_needed" -eq 1 ]] && is_service_active; then
         if ! run_as_root systemctl restart "$SERVICE_NAME"; then
             restore_config_backup "$CONFIG_BACKUP_FILE" || true
             run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
@@ -2585,23 +3017,6 @@ delete_certificate_group() {
         restore_config_backup "$CONFIG_BACKUP_FILE" || true
         warn "配置校验失败，已恢复原配置。"
         return 1
-    fi
-
-    if is_service_active; then
-        if ! run_as_root systemctl restart "$SERVICE_NAME"; then
-            restore_config_backup "$CONFIG_BACKUP_FILE" || true
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            warn "服务重启失败，已恢复证书组配置。"
-            return 1
-        fi
-        sleep 1
-        if ! is_service_active; then
-            restore_config_backup "$CONFIG_BACKUP_FILE" || true
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            warn "服务未正常运行，已恢复证书组配置。"
-            show_service_failure
-            return 1
-        fi
     fi
 
     ok "证书组 ${selected_tag} 已删除。"
@@ -2731,6 +3146,11 @@ print_node_list() {
     local provider
     local preferred
     local has_uri
+    local handshake_domain
+    local obfs_enabled
+    local obfs_type
+    local hop_enabled
+    local hop_range
     local count=0
 
     if ! require_root; then
@@ -2748,12 +3168,32 @@ print_node_list() {
         count=$((count + 1))
         preferred=$(node_state_tool get-field "$tag" "preferred_domain" 2>/dev/null || true)
         has_uri=$(node_state_tool has-uri "$tag" 2>/dev/null || true)
+        handshake_domain=$(node_state_tool get-field "$tag" "reality_handshake_domain" 2>/dev/null || true)
         echo "${count}. ${tag}"
         echo "   类型：${node_type}"
         echo "   端口：${port}/${network^^}"
         echo "   域名：${domain:--}"
         echo "   证书组：${provider:--}"
         echo "   优选域名：${preferred:-无}"
+        if [[ -n "$handshake_domain" ]]; then
+            echo "   Reality 握手域名：${handshake_domain}"
+        fi
+        if [[ "$node_type" == "hysteria2" ]]; then
+            IFS=$'\t' read -r obfs_enabled obfs_type _ \
+                <<<"$(config_tool hysteria2-obfs-info "$tag" 2>/dev/null || true)"
+            if [[ "$obfs_enabled" == "yes" ]]; then
+                echo "   Hysteria2 混淆：${obfs_type}"
+            else
+                echo "   Hysteria2 混淆：关闭"
+            fi
+            hop_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
+            hop_range=$(node_state_tool get-field "$tag" "port_hopping_range" 2>/dev/null || true)
+            if [[ "$hop_enabled" == "true" ]]; then
+                echo "   端口跳跃：${hop_range:-$HY2_PORT_HOP_RANGE}/UDP"
+            else
+                echo "   端口跳跃：关闭"
+            fi
+        fi
         echo "   分享 URI：$([[ "$has_uri" == "yes" ]] && echo 已保存 || echo 未保存)"
     done <<<"$rows"
     local pending_count
@@ -2816,6 +3256,848 @@ show_node_uri() {
     fi
     echo
     echo -e "${green}${uri}${none}"
+}
+
+select_modifiable_node_tag() {
+    local rows
+    local tag
+    local node_type
+    local port
+    local network
+    local kind
+    local detail
+    local count=0
+    local choice
+    local index
+    local label
+    local hop_enabled
+    local hop_range
+    local -a tags=()
+    local -a kinds=()
+    local -a ports=()
+    local -a networks=()
+
+    rows=$(config_tool list-modifiable-nodes 2>/dev/null || true)
+    if [[ -z "$rows" ]]; then
+        notice "当前没有可修改的 VLESS Reality 或 Hysteria2 节点。"
+        return 1
+    fi
+    while IFS=$'\t' read -r tag node_type port network kind detail; do
+        [[ -n "$tag" ]] || continue
+        count=$((count + 1))
+        tags+=("$tag")
+        kinds+=("$kind")
+        ports+=("$port")
+        networks+=("$network")
+        case "$kind" in
+        reality) label="VLESS Reality" ;;
+        hysteria2) label="Hysteria2" ;;
+        *) label="$node_type" ;;
+        esac
+        echo "${count}. ${tag}（${label}，${port}/${network^^}）"
+        case "$kind" in
+        reality) echo "   当前握手域名：${detail:--}" ;;
+        hysteria2)
+            echo "   当前混淆：${detail:--}"
+            hop_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
+            hop_range=$(node_state_tool get-field "$tag" "port_hopping_range" 2>/dev/null || true)
+            if [[ "$hop_enabled" == "true" ]]; then
+                echo "   端口跳跃：${hop_range:-$HY2_PORT_HOP_RANGE}/UDP"
+            else
+                echo "   端口跳跃：关闭"
+            fi
+            ;;
+        esac
+    done <<<"$rows"
+    read -rp "请选择节点 [1-${count}]: " choice || return 1
+    if [[ ! "$choice" =~ ^[0-9]+$ ]] || ((choice < 1 || choice > count)); then
+        warn "无效选择。"
+        return 1
+    fi
+    index=$((choice - 1))
+    SELECTED_NODE_TAG="${tags[$index]}"
+    SELECTED_NODE_KIND="${kinds[$index]}"
+    SELECTED_NODE_PORT="${ports[$index]}"
+    SELECTED_NODE_NETWORK="${networks[$index]}"
+}
+
+wait_for_node_listener() {
+    local port="$1"
+    local network="$2"
+    local attempt
+    local listeners
+
+    if ! command -v ss >/dev/null 2>&1; then
+        warn "未找到 ss，无法检查节点监听状态。"
+        return 0
+    fi
+    for attempt in 1 2 3 4 5; do
+        if [[ "$network" == "udp" ]]; then
+            listeners=$(run_as_root ss -H -lun 2>/dev/null || true)
+        else
+            listeners=$(run_as_root ss -H -ltn 2>/dev/null || true)
+        fi
+        if awk -v port="$port" '
+            {
+                fields = split($4, parts, ":")
+                if (parts[fields] == port) found = 1
+            }
+            END { exit !found }
+        ' <<<"$listeners"; then
+            return 0
+        fi
+        sleep 1
+    done
+    warn "未检测到 ${network^^} 端口 ${port} 的监听项。"
+    return 1
+}
+
+reload_sing_box_for_node_edit() {
+    local can_reload
+
+    can_reload=$(run_as_root systemctl show -p CanReload --value "$SERVICE_NAME" 2>/dev/null || true)
+    if [[ "$can_reload" == "yes" ]]; then
+        notice "正在重载 ${APP_NAME} 配置..."
+        run_as_root systemctl reload "$SERVICE_NAME"
+        return
+    fi
+    notice "${APP_NAME} 服务不支持重载，正在重启服务..."
+    run_as_root systemctl restart "$SERVICE_NAME"
+}
+
+apply_node_config_change() {
+    local action="$1"
+    local snapshot
+    local binary
+    local was_active=0
+    shift
+
+    NODE_EDIT_CONFIG_SNAPSHOT=""
+    NODE_EDIT_SERVICE_WAS_ACTIVE=0
+    binary=$(get_sing_box_bin)
+    if [[ -z "$binary" || ! -x "$binary" ]]; then
+        warn "未找到可用的 ${APP_NAME} 可执行文件。"
+        return 1
+    fi
+    snapshot=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.node-edit.XXXXXX") || return 1
+    if ! run_as_root cp -- "$CONFIG_FILE" "$snapshot" || ! chmod 0600 "$snapshot"; then
+        rm -f -- "$snapshot"
+        warn "无法保存本次修改的临时回滚快照。"
+        return 1
+    fi
+
+    if ! config_tool "$action" "$@"; then
+        rm -f -- "$snapshot"
+        return 1
+    fi
+    if ! ensure_config_access; then
+        restore_config_backup "$snapshot" || true
+        rm -f -- "$snapshot"
+        return 1
+    fi
+    if ! validate_config_with "$binary"; then
+        restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
+        rm -f -- "$snapshot"
+        warn "新配置校验失败，未重载服务。"
+        return 1
+    fi
+
+    if is_service_active; then
+        was_active=1
+    fi
+    if [[ "$was_active" -eq 1 ]]; then
+        if ! reload_sing_box_for_node_edit; then
+            restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
+            reload_sing_box_for_node_edit >/dev/null 2>&1 || true
+            rm -f -- "$snapshot"
+            warn "${APP_NAME} 重载或重启失败，已尝试恢复原配置。"
+            show_service_failure
+            return 1
+        fi
+        sleep 1
+        if ! is_service_active; then
+            restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
+            reload_sing_box_for_node_edit >/dev/null 2>&1 || true
+            rm -f -- "$snapshot"
+            warn "${APP_NAME} 应用新配置后未正常运行，已尝试恢复原配置。"
+            show_service_failure
+            return 1
+        fi
+        if ! wait_for_node_listener "$SELECTED_NODE_PORT" "$SELECTED_NODE_NETWORK"; then
+            restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
+            reload_sing_box_for_node_edit >/dev/null 2>&1 || true
+            rm -f -- "$snapshot"
+            warn "节点监听检查失败，已尝试恢复原配置。"
+            return 1
+        fi
+    else
+        notice "服务当前未运行，配置已写入，将在下次启动时生效。"
+    fi
+
+    NODE_EDIT_CONFIG_SNAPSHOT="$snapshot"
+    NODE_EDIT_SERVICE_WAS_ACTIVE="$was_active"
+}
+
+save_modified_node_info() {
+    local tag="$1"
+    local kind="$2"
+    local hop_enabled="${3:-}"
+    local hop_range="${4:-}"
+    local patch_file
+    local uri
+
+    patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.node-state.XXXXXX") || return 1
+    if ! prepare_modified_node_state "$tag" "$kind" "$patch_file" \
+        "$hop_enabled" "$hop_range"; then
+        rm -f -- "$patch_file"
+        return 1
+    fi
+    if ! node_state_tool upsert "$tag" "$patch_file"; then
+        rm -f -- "$patch_file"
+        warn "写入节点信息失败，请手动检查 ${NODE_STATE_FILE}。"
+        return 1
+    fi
+    rm -f -- "$patch_file"
+    uri=$(node_state_tool get-uri "$tag" 2>/dev/null || true)
+    if [[ -z "$uri" ]]; then
+        warn "读取更新后的节点 URI 失败。"
+        return 1
+    fi
+    printf '%s\n' "$uri"
+}
+
+apply_node_config_change_and_state() {
+    local tag="$1"
+    local kind="$2"
+    local hop_enabled="$3"
+    local hop_range="$4"
+    local action="$5"
+    local snapshot
+    local service_was_active
+    local uri
+    shift 5
+
+    if ! backup_node_state; then
+        warn "备份节点状态失败，已取消修改。"
+        return 1
+    fi
+    if ! apply_node_config_change "$action" "$@"; then
+        clear_node_state_backup
+        return 1
+    fi
+    snapshot="$NODE_EDIT_CONFIG_SNAPSHOT"
+    service_was_active="$NODE_EDIT_SERVICE_WAS_ACTIVE"
+    NODE_EDIT_CONFIG_SNAPSHOT=""
+    NODE_EDIT_SERVICE_WAS_ACTIVE=0
+
+    if ! uri=$(save_modified_node_info "$tag" "$kind" "$hop_enabled" "$hop_range"); then
+        restore_config_backup "$snapshot" ||
+            warn "恢复修改前的 sing-box 配置失败，请手动检查 ${CONFIG_FILE}。"
+        if [[ "$service_was_active" -eq 1 ]]; then
+            if ! reload_sing_box_for_node_edit >/dev/null 2>&1; then
+                run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+            fi
+            if ! is_service_active; then
+                run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+            fi
+            if ! is_service_active; then
+                warn "恢复修改前配置后 ${APP_NAME} 未正常运行。"
+                show_service_failure
+            fi
+        fi
+        restore_node_state_backup ||
+            warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        rm -f -- "$snapshot"
+        warn "写入节点信息失败，已恢复原配置和节点状态。"
+        return 1
+    fi
+
+    clear_node_state_backup
+    rm -f -- "$snapshot"
+    printf '%s\n' "$uri"
+}
+
+install_hy2_port_hopping_helper() {
+    local helper_file
+
+    helper_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.hy2-hop.XXXXXX") || return 1
+    cat >"$helper_file" <<'SH'
+#!/bin/sh
+set -eu
+
+table="sing_box_hy2_hop"
+
+usage() {
+    echo "用法：hy2-port-hop.sh start|stop 目标端口 起始端口 结束端口" >&2
+    exit 2
+}
+
+[ "$#" -eq 4 ] || usage
+action=$1
+target=$2
+start=$3
+end=$4
+
+for value in "$target" "$start" "$end"; do
+    case "$value" in
+    "" | *[!0-9]*) usage ;;
+    esac
+done
+[ "$target" -ge 1 ] && [ "$target" -le 65535 ] || usage
+[ "$start" -ge 1 ] && [ "$end" -le 65535 ] && [ "$start" -le "$end" ] || usage
+
+iface=""
+if command -v ip >/dev/null 2>&1; then
+    iface=$(ip route show default 2>/dev/null | awk '/^default/ { print $5; exit }')
+fi
+[ -n "$iface" ] || iface="eth0"
+case "$iface" in
+*[!A-Za-z0-9_.:-]*)
+    echo "无法识别默认网络接口。" >&2
+    exit 1
+    ;;
+esac
+
+start_nft() {
+    command -v nft >/dev/null 2>&1 || return 1
+    nft delete table inet "$table" >/dev/null 2>&1 || true
+    nft add table inet "$table" || return 1
+    if ! nft "add chain inet $table prerouting { type nat hook prerouting priority dstnat; policy accept; }"; then
+        nft delete table inet "$table" >/dev/null 2>&1 || true
+        return 1
+    fi
+    if ! nft add rule inet "$table" prerouting \
+        iifname "$iface" udp dport "${start}-${end}" redirect to ":$target"; then
+        nft delete table inet "$table" >/dev/null 2>&1 || true
+        return 1
+    fi
+    if ! nft "add chain inet $table input_hy2_guard { type filter hook input priority -5; policy accept; }"; then
+        nft delete table inet "$table" >/dev/null 2>&1 || true
+        return 1
+    fi
+    if ! nft add rule inet "$table" input_hy2_guard \
+        iifname "$iface" udp dport "$target" \
+        ct original proto-dst "${start}-${end}" accept; then
+        nft delete table inet "$table" >/dev/null 2>&1 || true
+        return 1
+    fi
+    if ! nft add rule inet "$table" input_hy2_guard \
+        iifname "$iface" udp dport "$target" drop; then
+        nft delete table inet "$table" >/dev/null 2>&1 || true
+        return 1
+    fi
+}
+
+stop_rules() {
+    nft delete table inet "$table" >/dev/null 2>&1 || true
+}
+
+case "$action" in
+start)
+    if start_nft; then
+        exit 0
+    fi
+    echo "创建 nftables 端口跳跃规则失败。" >&2
+    exit 1
+    ;;
+stop)
+    stop_rules
+    ;;
+*)
+    usage
+    ;;
+esac
+SH
+    if ! run_as_root install -d -m 0755 -o root -g root \
+        "$(dirname "$HY2_PORT_HOP_HELPER")"; then
+        rm -f -- "$helper_file"
+        return 1
+    fi
+    if ! run_as_root install -m 0755 -o root -g root \
+        -- "$helper_file" "$HY2_PORT_HOP_HELPER"; then
+        rm -f -- "$helper_file"
+        return 1
+    fi
+    rm -f -- "$helper_file"
+}
+
+hy2_port_hopping_service_active() {
+    run_as_root systemctl is-active --quiet "$HY2_PORT_HOP_SERVICE"
+}
+
+enable_hy2_port_hopping() {
+    local port="$1"
+    local range="$HY2_PORT_HOP_RANGE"
+    local start="${range%-*}"
+    local end="${range#*-}"
+    local unit_file
+
+    if ! validate_port "$port"; then
+        warn "Hysteria2 监听端口无效，无法启用端口跳跃。"
+        return 1
+    fi
+    if [[ "$port" != "443" ]]; then
+        warn "端口跳跃策略要求 Hysteria2 监听 UDP 443，当前端口为 ${port}。"
+        return 1
+    fi
+    if ! command -v nft >/dev/null 2>&1; then
+        warn "未检测到 nftables，无法启用端口跳跃。"
+        return 1
+    fi
+    if ! install_hy2_port_hopping_helper; then
+        warn "安装端口跳跃辅助脚本失败。"
+        return 1
+    fi
+
+    unit_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.hy2-hop-unit.XXXXXX") || return 1
+    cat >"$unit_file" <<EOF
+[Unit]
+Description=sing-box Hysteria2 UDP port hopping
+After=network-online.target ${SERVICE_NAME}.service nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=${HY2_PORT_HOP_HELPER} start ${port} ${start} ${end}
+ExecReload=${HY2_PORT_HOP_HELPER} start ${port} ${start} ${end}
+ExecStop=${HY2_PORT_HOP_HELPER} stop ${port} ${start} ${end}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    if ! run_as_root install -m 0644 -o root -g root \
+        -- "$unit_file" "$HY2_PORT_HOP_SERVICE_FILE"; then
+        rm -f -- "$unit_file"
+        warn "写入端口跳跃 systemd 服务失败。"
+        return 1
+    fi
+    rm -f -- "$unit_file"
+
+    if ! run_as_root systemctl daemon-reload ||
+        ! run_as_root systemctl enable "$HY2_PORT_HOP_SERVICE" >/dev/null 2>&1 ||
+        ! run_as_root systemctl restart "$HY2_PORT_HOP_SERVICE"; then
+        warn "启动端口跳跃服务失败。"
+        run_as_root journalctl -u "$HY2_PORT_HOP_SERVICE" -n 20 --no-pager >&2 || true
+        run_as_root systemctl disable --now "$HY2_PORT_HOP_SERVICE" >/dev/null 2>&1 || true
+        return 1
+    fi
+    sleep 1
+    if ! run_as_root systemctl is-active --quiet "$HY2_PORT_HOP_SERVICE"; then
+        warn "端口跳跃服务未保持运行。"
+        run_as_root journalctl -u "$HY2_PORT_HOP_SERVICE" -n 20 --no-pager >&2 || true
+        run_as_root systemctl disable --now "$HY2_PORT_HOP_SERVICE" >/dev/null 2>&1 || true
+        return 1
+    fi
+}
+
+disable_hy2_port_hopping() {
+    local port="$1"
+    local range="$HY2_PORT_HOP_RANGE"
+    local start="${range%-*}"
+    local end="${range#*-}"
+
+    if [[ -f "$HY2_PORT_HOP_SERVICE_FILE" ]]; then
+        if ! run_as_root systemctl disable --now "$HY2_PORT_HOP_SERVICE" >/dev/null 2>&1; then
+            warn "停止端口跳跃 systemd 服务失败。"
+            return 1
+        fi
+        run_as_root systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [[ -x "$HY2_PORT_HOP_HELPER" ]]; then
+        if ! run_as_root "$HY2_PORT_HOP_HELPER" stop "$port" "$start" "$end"; then
+            warn "清理端口跳跃规则失败。"
+            return 1
+        fi
+    fi
+}
+
+print_hysteria2_hop_notice() {
+    local port="$1"
+    local enabled="$2"
+
+    if [[ "$enabled" -eq 1 ]]; then
+        notice "外部直连 UDP ${port} 已关闭（仅影响 UDP，TCP ${port} 不受影响）。"
+        notice "只允许经 ${HY2_PORT_HOP_RANGE} NAT 重定向后的 Hysteria2 流量。"
+        notice "请确认 VPS 防火墙和云安全组已放行 UDP ${HY2_PORT_HOP_RANGE}。"
+    else
+        notice "外部直连 UDP ${port} 已放行；请确认云安全组同样放行。"
+    fi
+}
+
+set_hysteria2_port_hopping() {
+    local tag="$1"
+    local port="$2"
+    local state_enabled
+    local service_active=0
+    local target_enabled
+    local answer
+    local uri
+
+    state_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
+    if [[ "$(node_state_tool has-uri "$tag" 2>/dev/null || true)" != "yes" ]]; then
+        warn "节点 ${tag} 没有保存分享 URI，无法更新端口跳跃节点信息。"
+        return 1
+    fi
+    if hy2_port_hopping_service_active; then
+        service_active=1
+    fi
+
+    if [[ "$state_enabled" == "true" && "$service_active" -eq 1 ]]; then
+        target_enabled=0
+        read -rp "关闭端口跳跃后所有客户端都需更新，确认继续? [y/N]: " answer || return 1
+        if ! answer_is_yes "$answer"; then
+            echo "已取消。"
+            return 0
+        fi
+    elif [[ "$state_enabled" == "true" ]]; then
+        target_enabled=1
+        notice "节点状态为开启，但守卫服务未运行，将修复端口跳跃。"
+    elif [[ "$service_active" -eq 1 ]]; then
+        target_enabled=0
+        notice "节点状态为关闭，但守卫规则仍在运行，将清理异常规则。"
+    else
+        target_enabled=1
+    fi
+
+    if [[ "$target_enabled" -eq 0 ]]; then
+        if ! disable_hy2_port_hopping "$port"; then
+            return 1
+        fi
+        if ! uri=$(save_modified_node_info "$tag" "hysteria2" "no" ""); then
+            warn "更新节点信息失败，正在恢复端口跳跃规则。"
+            enable_hy2_port_hopping "$port" || true
+            return 1
+        fi
+        echo
+        if [[ "$state_enabled" != "true" && "$service_active" -eq 1 ]]; then
+            ok "Hysteria2 异常端口跳跃规则已清理。"
+        else
+            ok "Hysteria2 端口跳跃已关闭。"
+        fi
+        echo "客户端端口：${port}/UDP"
+        echo "新的分享 URI："
+        echo -e "${green}${uri}${none}"
+        print_hysteria2_hop_notice "$port" 0
+        return
+    fi
+
+    if ! enable_hy2_port_hopping "$port"; then
+        return 1
+    fi
+    if ! uri=$(save_modified_node_info "$tag" "hysteria2" "yes" "$HY2_PORT_HOP_RANGE"); then
+        warn "更新节点信息失败，正在关闭端口跳跃规则。"
+        disable_hy2_port_hopping "$port" || true
+        return 1
+    fi
+    echo
+    if [[ "$state_enabled" == "true" ]]; then
+        ok "Hysteria2 端口跳跃守卫已修复。"
+    else
+        ok "Hysteria2 端口跳跃已开启。"
+    fi
+    echo "服务端监听端口：${port}/UDP"
+    echo "客户端跳跃范围：${HY2_PORT_HOP_RANGE}/UDP"
+    echo "新的分享 URI："
+    echo -e "${green}${uri}${none}"
+    print_hysteria2_hop_notice "$port" 1
+}
+
+rollback_hysteria2_creation() {
+    local port="$1"
+    local service_was_active="$2"
+    local node_existed="$3"
+    local previous_hop_enabled="$4"
+    local previous_hop_port="$5"
+    local cleanup_tls="$6"
+
+    disable_hy2_port_hopping "$port" ||
+        warn "回滚端口跳跃规则失败，请手动检查 nftables。"
+    restore_config_backup "$CONFIG_BACKUP_FILE" ||
+        warn "恢复创建前的 sing-box 配置失败，请手动检查 ${CONFIG_FILE}。"
+    if [[ "$service_was_active" -eq 1 ]]; then
+        if ! reload_sing_box_for_node_edit >/dev/null 2>&1; then
+            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        fi
+        if ! is_service_active; then
+            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        fi
+        if ! is_service_active; then
+            warn "回滚后 ${APP_NAME} 未正常运行。"
+            show_service_failure
+        fi
+    fi
+    restore_node_state_backup ||
+        warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+    clear_node_state_backup
+    if [[ "$node_existed" -eq 0 ]]; then
+        node_state_tool delete "hysteria2" >/dev/null 2>&1 || true
+    fi
+    if [[ "$previous_hop_enabled" == "true" ]]; then
+        enable_hy2_port_hopping "$previous_hop_port" ||
+            warn "恢复原端口跳跃规则失败，请手动检查 nftables。"
+    fi
+    if [[ "$cleanup_tls" -eq 1 ]]; then
+        cleanup_new_hysteria2_tls_resources || true
+    fi
+}
+
+cleanup_new_hysteria2_tls_resources() {
+    [[ -z "${TLS_NODE_PREVIOUS_DOMAIN:-}" ]] || return 0
+    [[ -n "${TLS_NODE_DOMAIN:-}" && -n "${TLS_NODE_CERT_TAG:-}" ]] || return 0
+    if ! cleanup_cloudflare_node_resources \
+        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_DOMAIN" \
+        "$TLS_NODE_RECORD_ID" "$TLS_NODE_PROXIED"; then
+        warn "回滚 Cloudflare A 记录或 Origin Rule 未完全成功，请手动检查。"
+        return 1
+    fi
+}
+
+select_hysteria2_obfs_type() {
+    local choice
+
+    while :; do
+        echo "请选择混淆类型:" >&2
+        echo "  1. Salamander" >&2
+        echo "  2. Gecko" >&2
+        read -rp "请输入选项 [1-2]: " choice || return 1
+        case "$choice" in
+        1)
+            printf '%s\n' "salamander"
+            return 0
+            ;;
+        2)
+            printf '%s\n' "gecko"
+            return 0
+            ;;
+        *)
+            error
+            ;;
+        esac
+    done
+}
+
+modify_reality_node() {
+    local tag="$SELECTED_NODE_TAG"
+    local current_domain
+    local target_port
+    local new_domain
+    local uri
+
+    echo
+    echo -e "${yellow}修改 VLESS Reality 节点${none}"
+    echo "----------------------------------------------------------------"
+    IFS=$'\t' read -r current_domain target_port \
+        <<<"$(config_tool reality-info "$tag" 2>/dev/null || true)"
+    if [[ -z "$current_domain" ]]; then
+        warn "读取 Reality 节点配置失败。"
+        return 1
+    fi
+    if [[ "$(node_state_tool has-uri "$tag" 2>/dev/null || true)" != "yes" ]]; then
+        warn "节点 ${tag} 没有保存分享 URI，无法安全生成修改后的节点信息。"
+        return 1
+    fi
+    echo "节点标识：${tag}"
+    echo "当前握手域名：${current_domain}"
+    echo "握手目标端口：${target_port}"
+    echo
+    read -rp "请输入新的 TLS 握手域名: " new_domain || return 1
+    new_domain="${new_domain,,}"
+    if ! is_valid_domain_name "$new_domain"; then
+        warn "握手域名格式无效，不能包含端口、路径或 IP 地址。"
+        return 1
+    fi
+    if [[ "$new_domain" == "$current_domain" ]]; then
+        notice "握手域名未发生变化。"
+        return 0
+    fi
+
+    if ! uri=$(apply_node_config_change_and_state \
+        "$tag" "reality" "" "" "update-reality-domain" "$tag" "$new_domain"); then
+        return 1
+    fi
+
+    echo
+    ok "VLESS Reality 节点配置已更新。"
+    echo "握手域名：${new_domain}"
+    echo "新的分享 URI："
+    echo -e "${green}${uri}${none}"
+}
+
+modify_hysteria2_node() {
+    local tag="$SELECTED_NODE_TAG"
+    local enabled
+    local current_type
+    local hop_enabled
+    local hop_range
+    local hop_service_active=0
+    local hop_label
+    local obfs_type
+    local obfs_password
+    local choice
+    local answer
+    local uri
+    local config_mode=""
+    local config_type=""
+    local config_password=""
+
+    IFS=$'\t' read -r enabled current_type _ \
+        <<<"$(config_tool hysteria2-obfs-info "$tag" 2>/dev/null || true)"
+    if [[ "$enabled" != "yes" && "$enabled" != "no" ]]; then
+        warn "读取 Hysteria2 混淆配置失败。"
+        return 1
+    fi
+    if [[ "$(node_state_tool has-uri "$tag" 2>/dev/null || true)" != "yes" ]]; then
+        warn "节点 ${tag} 没有保存分享 URI，无法安全生成修改后的节点信息。"
+        return 1
+    fi
+    hop_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
+    hop_range=$(node_state_tool get-field "$tag" "port_hopping_range" 2>/dev/null || true)
+    if hy2_port_hopping_service_active; then
+        hop_service_active=1
+    fi
+
+    echo
+    echo -e "${yellow}修改 Hysteria2 节点${none}"
+    echo "----------------------------------------------------------------"
+    echo "节点标识：${tag}"
+    if [[ "$enabled" == "yes" ]]; then
+        echo "当前混淆：${current_type}"
+    else
+        echo "当前混淆：关闭"
+    fi
+    if [[ "$hop_enabled" == "true" && "$hop_service_active" -eq 1 ]]; then
+        hop_label="开启（${hop_range:-$HY2_PORT_HOP_RANGE}，外部 UDP ${SELECTED_NODE_PORT} 关闭）"
+    elif [[ "$hop_enabled" == "true" ]]; then
+        hop_label="开启，但守卫服务未运行"
+    elif [[ "$hop_service_active" -eq 1 ]]; then
+        hop_label="关闭，但守卫规则仍在运行"
+    else
+        hop_label="关闭"
+    fi
+    echo "端口跳跃：${hop_label}"
+    echo "  1. 启用混淆"
+    echo "  2. 更换混淆类型"
+    echo "  3. 轮换混淆密码"
+    echo "  4. 关闭混淆"
+    if [[ "$hop_enabled" == "true" && "$hop_service_active" -eq 1 ]]; then
+        echo "  5. 关闭端口跳跃"
+    elif [[ "$hop_enabled" == "true" ]]; then
+        echo "  5. 修复端口跳跃"
+    elif [[ "$hop_service_active" -eq 1 ]]; then
+        echo "  5. 清理异常端口跳跃规则"
+    else
+        echo "  5. 开启端口跳跃（${HY2_PORT_HOP_RANGE}）"
+    fi
+    echo "  6. 返回"
+    read -rp "请输入选项 [1-6]: " choice || return 1
+
+    case "$choice" in
+    1)
+        if [[ "$enabled" == "yes" ]]; then
+            notice "Hysteria2 混淆已经启用。"
+            return 0
+        fi
+        obfs_type=$(select_hysteria2_obfs_type) || return 1
+        obfs_password=$(generate_random_hex 16) || {
+            warn "生成 Hysteria2 混淆密码失败。"
+            return 1
+        }
+        config_mode="enable"
+        config_type="$obfs_type"
+        config_password="$obfs_password"
+        ;;
+    2)
+        if [[ "$enabled" != "yes" ]]; then
+            warn "Hysteria2 混淆当前未启用。"
+            return 1
+        fi
+        obfs_type=$(select_hysteria2_obfs_type) || return 1
+        if [[ "$obfs_type" == "$current_type" ]]; then
+            notice "混淆类型未发生变化。"
+            return 0
+        fi
+        config_mode="type"
+        config_type="$obfs_type"
+        ;;
+    3)
+        if [[ "$enabled" != "yes" ]]; then
+            warn "Hysteria2 混淆当前未启用。"
+            return 1
+        fi
+        obfs_password=$(generate_random_hex 16) || {
+            warn "生成 Hysteria2 混淆密码失败。"
+            return 1
+        }
+        config_mode="rotate"
+        config_password="$obfs_password"
+        ;;
+    4)
+        if [[ "$enabled" != "yes" ]]; then
+            notice "Hysteria2 混淆已经关闭。"
+            return 0
+        fi
+        read -rp "关闭混淆后所有客户端都需更新，确认继续? [y/N]: " answer || return 1
+        if ! answer_is_yes "$answer"; then
+            echo "已取消。"
+            return 0
+        fi
+        config_mode="disable"
+        ;;
+    5)
+        set_hysteria2_port_hopping "$tag" "$SELECTED_NODE_PORT"
+        return
+        ;;
+    6)
+        return 0
+        ;;
+    *)
+        error
+        return 1
+        ;;
+    esac
+
+    if [[ -n "$config_mode" ]]; then
+        if ! uri=$(apply_node_config_change_and_state \
+            "$tag" "hysteria2" "" "" "update-hysteria2-obfs" \
+            "$tag" "$config_mode" "$config_type" "$config_password"); then
+            return 1
+        fi
+        IFS=$'\t' read -r enabled current_type _ \
+            <<<"$(config_tool hysteria2-obfs-info "$tag" 2>/dev/null || true)"
+        echo
+        ok "Hysteria2 节点混淆配置已更新。"
+        if [[ "$enabled" == "yes" ]]; then
+            echo "混淆类型：${current_type}"
+        else
+            echo "混淆类型：关闭"
+        fi
+        echo "新的分享 URI："
+        echo -e "${green}${uri}${none}"
+    fi
+}
+
+modify_node() {
+    echo
+    echo -e "${yellow}修改节点${none}"
+    echo "----------------------------------------------------------------"
+
+    if ! require_root || ! ensure_systemd; then
+        return 1
+    fi
+    select_modifiable_node_tag || return 1
+    case "$SELECTED_NODE_KIND" in
+    reality) modify_reality_node ;;
+    hysteria2) modify_hysteria2_node ;;
+    *)
+        warn "不支持的节点修改类型。"
+        return 1
+        ;;
+    esac
 }
 
 remove_inbound_with_restart() {
@@ -2918,23 +4200,37 @@ delete_node() {
     esac
     [[ -n "$origin_rule_port" ]] || origin_rule_port="0"
 
-    read -rp "确认删除节点 ${tag}? 删除会重启服务并中断其他节点连接 [y/N]: " answer || return 1
+    read -rp "确认删除节点 ${tag}? [y/N]: " answer || return 1
     if ! answer_is_yes "$answer"; then
         echo "已取消。"
         return 0
     fi
-
-    if ! remove_inbound_with_restart "$tag"; then
-        return 1
-    fi
+    confirm_service_restart "删除节点" || return 0
 
     if [[ -n "$provider" && -n "$base_domain" && -n "$domain" ]]; then
         cleanup_needed=1
-        save_node_state "$tag" "$node_type" "$domain" "$port" "$network" \
+        if ! backup_node_state; then
+            warn "备份节点状态失败，已取消删除。"
+            return 1
+        fi
+        if ! save_node_state "$tag" "$node_type" "$domain" "$port" "$network" \
             "$provider" "$base_domain" "$record_id" \
             "$([[ "$proxied" == "true" ]] && echo yes || echo no)" \
             "$origin_rule_ok" "$origin_rule_id" "$origin_rule_port" \
-            "$preferred_domain" "$uri" "yes" || true
+            "$preferred_domain" "$uri" "yes"; then
+            restore_node_state_backup || true
+            clear_node_state_backup
+            warn "保存待清理状态失败，已取消删除。"
+            return 1
+        fi
+    fi
+
+    if ! remove_inbound_with_restart "$tag"; then
+        if [[ "$cleanup_needed" -eq 1 ]]; then
+            restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+            clear_node_state_backup
+        fi
+        return 1
     fi
 
     if [[ "$cleanup_needed" -eq 1 ]]; then
@@ -2947,6 +4243,7 @@ delete_node() {
             warn "节点 ${tag} 已从本地配置删除，但 Cloudflare 资源清理未完成。"
             warn "可在节点管理中执行「重试待清理资源」。"
         fi
+        clear_node_state_backup
     else
         node_state_tool delete "$tag" >/dev/null 2>&1 || true
         ok "节点 ${tag} 已删除。"
@@ -3022,17 +4319,19 @@ node_management_menu() {
         echo "请选择节点管理功能:"
         echo "  1. 查看节点"
         echo "  2. 查看分享 URI"
-        echo "  3. 删除节点"
-        echo "  4. 重试待清理资源"
-        echo "  5. 返回上级菜单"
-        read -rp "请输入选项 [1-5]: " choice || return 0
+        echo "  3. 修改节点"
+        echo "  4. 删除节点"
+        echo "  5. 重试待清理资源"
+        echo "  6. 返回上级菜单"
+        read -rp "请输入选项 [1-6]: " choice || return 0
 
         case "$choice" in
         1) print_node_list ;;
         2) show_node_uri ;;
-        3) delete_node ;;
-        4) retry_pending_cleanup ;;
-        5) return 0 ;;
+        3) modify_node ;;
+        4) delete_node ;;
+        5) retry_pending_cleanup ;;
+        6) return 0 ;;
         *) error ;;
         esac
 
@@ -3091,15 +4390,15 @@ apply_inbound_patch() {
     if is_service_active; then
         was_active=1
     fi
-    run_as_root systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    if [[ "$was_active" -eq 0 ]]; then
+        notice "服务当前未运行，配置已写入；将在下次启动时生效。"
+        LAST_CONFIG_BACKUP="$CONFIG_BACKUP_FILE"
+        return 0
+    fi
 
     if ! run_as_root systemctl restart "$SERVICE_NAME"; then
         restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        if [[ "$was_active" -eq 1 ]]; then
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-        else
-            run_as_root systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-        fi
+        run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
         warn "重启 ${APP_NAME} 失败，已恢复原配置。"
         show_service_failure
         return 1
@@ -3108,11 +4407,7 @@ apply_inbound_patch() {
     sleep 1
     if ! is_service_active; then
         restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        if [[ "$was_active" -eq 1 ]]; then
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-        else
-            run_as_root systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-        fi
+        run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
         warn "${APP_NAME} 未正常运行，已恢复原配置。"
         show_service_failure
         return 1
@@ -3235,12 +4530,6 @@ prepare_tls_node_context() {
             return 1
         fi
         notice "节点 ${node_tag} 使用随机域名 ${TLS_NODE_DOMAIN}"
-    fi
-
-    if [[ -z "$TLS_NODE_PREVIOUS_DOMAIN" ]]; then
-        save_node_state "$node_tag" "$node_tag" "$TLS_NODE_DOMAIN" "0" "tcp" \
-            "$SELECTED_CERT_TAG" "$SELECTED_CERT_BASE" "" "$proxied" "0" "" \
-            "$origin_port" "" "" "yes" || true
     fi
 
     detected_ip=$(get_default_public_ipv4 2>/dev/null || true)
@@ -3640,17 +4929,32 @@ generate_vless_reality_vision() {
 }
 EOF
 
-    if ! apply_inbound_patch "$patch_file"; then
+    if ! backup_node_state; then
+        warn "备份节点状态失败，已取消创建 VLESS Reality 节点。"
         return 1
     fi
-
     server_for_url=$(format_server_for_url "$server")
     vless_url="vless://${uuid}@${server_for_url}:${port}?encryption=none&flow=xtls-rprx-vision&fp=chrome&pbk=${public_key}&security=reality&sid=${short_id}&sni=${sni}&spx=%2F&type=tcp#${node_name}"
-    save_node_state "$node_tag" "$node_tag" "$server" "$port" "tcp" \
-        "" "" "" "no" "0" "" "0" "" "$vless_url" || true
+    if ! save_node_state "$node_tag" "$node_tag" "$server" "$port" "tcp" \
+        "" "" "" "no" "0" "" "0" "" "$vless_url"; then
+        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        return 1
+    fi
+    if ! apply_inbound_patch "$patch_file"; then
+        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        return 1
+    fi
+    clear_node_state_backup
 
     echo
-    ok "VLESS Reality 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    if is_service_active; then
+        ok "VLESS Reality 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    else
+        ok "VLESS Reality 节点已写入 ${CONFIG_FILE}。"
+        notice "服务当前未运行，节点将在下次启动时生效。"
+    fi
     echo "---------- VLESS Reality 节点信息 ----------"
     echo -e "${green}${vless_url}${none}"
     echo "--------------------------------------------"
@@ -3689,16 +4993,15 @@ confirm_node_overwrite() {
     local node_label="$2"
     local answer
 
-    if [[ "$(config_tool has-inbound "$node_tag" 2>/dev/null || true)" != "yes" ]]; then
-        return 0
+    if [[ "$(config_tool has-inbound "$node_tag" 2>/dev/null || true)" == "yes" ]]; then
+        warn "节点 ${node_tag} 已存在。继续生成会替换配置、更换凭据并使旧分享 URI 失效。"
+        read -rp "确认覆盖 ${node_label} 节点? [y/N]: " answer || return 1
+        if ! answer_is_yes "$answer"; then
+            echo "已取消。"
+            return 1
+        fi
     fi
-    warn "节点 ${node_tag} 已存在。继续生成会重启服务、替换配置、更换凭据并使旧分享 URI 失效。"
-    read -rp "确认覆盖 ${node_label} 节点? [y/N]: " answer || return 1
-    if answer_is_yes "$answer"; then
-        return 0
-    fi
-    echo "已取消。"
-    return 1
+    confirm_service_restart "创建或更新节点" || return 1
 }
 
 generate_anytls_node() {
@@ -3724,6 +5027,11 @@ generate_anytls_node() {
     prepare_tls_node_context "anytls" || return 1
 
     patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.anytls.XXXXXX") || return 1
+    if ! backup_node_state; then
+        rm -f -- "$patch_file"
+        warn "备份节点状态失败，已取消创建 AnyTLS 节点。"
+        return 1
+    fi
     cat >"$patch_file" <<EOF
 {
   "type": "anytls",
@@ -3744,21 +5052,36 @@ generate_anytls_node() {
 }
 EOF
 
+    uri="anytls://${password}@${TLS_NODE_DOMAIN}:${port}/?sni=${TLS_NODE_DOMAIN}&insecure=0#AnyTLS"
+    if ! save_node_state "anytls" "anytls" "$TLS_NODE_DOMAIN" "$port" "tcp" \
+        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
+        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
+        "$TLS_NODE_ORIGIN_PORT" "" "$uri"; then
+        rm -f -- "$patch_file"
+        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        return 1
+    fi
     if ! apply_tls_inbound_patch "$patch_file"; then
         rm -f -- "$patch_file"
+        restore_failed_tls_state
         return 1
     fi
     rm -f -- "$patch_file"
-
-    uri="anytls://${password}@${TLS_NODE_DOMAIN}:${port}/?sni=${TLS_NODE_DOMAIN}&insecure=0#AnyTLS"
-    save_node_state "anytls" "anytls" "$TLS_NODE_DOMAIN" "$port" "tcp" \
-        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
-        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
-        "$TLS_NODE_ORIGIN_PORT" "" "$uri" || true
-    wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
-        "$ACME_CERT_WAIT_TIMEOUT" || true
+    clear_node_state_backup
+    if is_service_active; then
+        wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
+            "$ACME_CERT_WAIT_TIMEOUT" || true
+    else
+        notice "服务当前未运行，已跳过证书签发等待。"
+    fi
     echo
-    ok "AnyTLS 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    if is_service_active; then
+        ok "AnyTLS 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    else
+        ok "AnyTLS 节点已写入 ${CONFIG_FILE}。"
+        notice "服务当前未运行，节点将在下次启动时生效。"
+    fi
     echo "---------- AnyTLS 节点信息 ----------"
     echo -e "${green}${uri}${none}"
     echo "-------------------------------------"
@@ -3779,11 +5102,17 @@ generate_hysteria2_node() {
     local patch_file
     local uri
     local enable_obfs
-    local obfs_choice
     local obfs_type=""
     local obfs_secret=""
     local obfs_block=""
     local obfs_query=""
+    local enable_port_hopping
+    local hop_requested=0
+    local service_was_active=0
+    local node_existed=0
+    local previous_hop_enabled=""
+    local previous_hop_port=""
+    local cleanup_tls=0
 
     echo
     echo -e "${yellow}生成 Hysteria2 节点${none}"
@@ -3795,6 +5124,38 @@ generate_hysteria2_node() {
     confirm_node_overwrite "hysteria2" "Hysteria2" || return 0
 
     port=$(select_node_port "hysteria2" "443" "udp" "请输入 Hysteria2 监听端口 [默认 443]: ") || return 1
+    read -rp "是否开启端口跳跃（UDP ${HY2_PORT_HOP_RANGE}）? [y/N]: " enable_port_hopping || return 1
+    case "${enable_port_hopping,,}" in
+    y | yes)
+        hop_requested=1
+        if [[ "$port" != "443" ]]; then
+            warn "端口跳跃策略要求 Hysteria2 监听 UDP 443，当前端口为 ${port}。"
+            return 1
+        fi
+        ;;
+    "" | n | no)
+        ;;
+    *)
+        warn "无效输入，已取消创建 Hysteria2 节点。"
+        return 1
+        ;;
+    esac
+    if node_state_tool get-field "hysteria2" "domain" >/dev/null 2>&1 ||
+        [[ "$(config_tool has-inbound "hysteria2" 2>/dev/null || true)" == "yes" ]]; then
+        node_existed=1
+    fi
+    previous_hop_enabled=$(node_state_tool get-field "hysteria2" "port_hopping_enabled" 2>/dev/null || true)
+    previous_hop_port=$(node_state_tool get-field "hysteria2" "port" 2>/dev/null || true)
+    if [[ -z "$previous_hop_port" ]]; then
+        previous_hop_port=$(config_tool inbound-info "hysteria2" 2>/dev/null | cut -f3 || true)
+    fi
+    if [[ "$previous_hop_enabled" != "true" ]] &&
+        hy2_port_hopping_service_active; then
+        previous_hop_enabled="true"
+    fi
+    if is_service_active; then
+        service_was_active=1
+    fi
     password=$(generate_random_hex 16) || {
         warn "生成 Hysteria2 密码失败。"
         return 1
@@ -3802,25 +5163,7 @@ generate_hysteria2_node() {
     read -rp "是否开启 Hysteria2 流量混淆? [y/N]: " enable_obfs || return 1
     case "${enable_obfs,,}" in
     y | yes)
-        while :; do
-            echo "请选择混淆方案:"
-            echo "  1. Salamander"
-            echo "  2. Gecko"
-            read -rp "请输入选项 [1-2]: " obfs_choice || return 1
-            case "$obfs_choice" in
-            1)
-                obfs_type="salamander"
-                break
-                ;;
-            2)
-                obfs_type="gecko"
-                break
-                ;;
-            *)
-                error
-                ;;
-            esac
-        done
+        obfs_type=$(select_hysteria2_obfs_type) || return 1
         obfs_secret=$(generate_random_hex 16) || {
             warn "生成 Hysteria2 混淆密码失败。"
             return 1
@@ -3846,9 +5189,23 @@ EOF
 )
         obfs_query="&obfs=${obfs_type}&obfs-password=${obfs_secret}"
     fi
-    prepare_tls_node_context "hysteria2" || return 1
-
     patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.hysteria2.XXXXXX") || return 1
+    if ! backup_node_state; then
+        rm -f -- "$patch_file"
+        warn "备份节点状态失败，已取消创建 Hysteria2 节点。"
+        return 1
+    fi
+    if ! prepare_tls_node_context "hysteria2"; then
+        rm -f -- "$patch_file"
+        restore_node_state_backup ||
+            warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        cleanup_new_hysteria2_tls_resources || true
+        return 1
+    fi
+    if [[ -z "$TLS_NODE_PREVIOUS_DOMAIN" ]]; then
+        cleanup_tls=1
+    fi
     cat >"$patch_file" <<EOF
 {
   "type": "hysteria2",
@@ -3873,26 +5230,75 @@ EOF
 }
 EOF
 
+    uri="hysteria2://${password}@${TLS_NODE_DOMAIN}:${port}/?sni=${TLS_NODE_DOMAIN}&insecure=0${obfs_query}#Hysteria2"
+    if ! save_node_state "hysteria2" "hysteria2" "$TLS_NODE_DOMAIN" "$port" "udp" \
+        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
+        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
+        "$TLS_NODE_ORIGIN_PORT" "" "$uri"; then
+        rm -f -- "$patch_file"
+        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        cleanup_new_hysteria2_tls_resources || true
+        return 1
+    fi
     if ! apply_tls_inbound_patch "$patch_file"; then
         rm -f -- "$patch_file"
+        restore_failed_tls_state
         return 1
     fi
     rm -f -- "$patch_file"
-
-    uri="hysteria2://${password}@${TLS_NODE_DOMAIN}:${port}/?sni=${TLS_NODE_DOMAIN}&insecure=0${obfs_query}#Hysteria2"
-    save_node_state "hysteria2" "hysteria2" "$TLS_NODE_DOMAIN" "$port" "udp" \
-        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
-        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
-        "$TLS_NODE_ORIGIN_PORT" "" "$uri" || true
-    wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
-        "$ACME_CERT_WAIT_TIMEOUT" || true
+    if [[ "$hop_requested" -eq 1 ]]; then
+        if ! enable_hy2_port_hopping "$port"; then
+            warn "创建 Hysteria2 节点后启用端口跳跃失败，正在回滚。"
+            rollback_hysteria2_creation "$port" "$service_was_active" "$node_existed" \
+                "$previous_hop_enabled" "$previous_hop_port" "$cleanup_tls"
+            return 1
+        fi
+        if ! uri=$(save_modified_node_info "hysteria2" "hysteria2" \
+            "yes" "$HY2_PORT_HOP_RANGE"); then
+            warn "写入端口跳跃节点信息失败，正在回滚。"
+            rollback_hysteria2_creation "$port" "$service_was_active" "$node_existed" \
+                "$previous_hop_enabled" "$previous_hop_port" "$cleanup_tls"
+            return 1
+        fi
+    elif [[ "$previous_hop_enabled" == "true" ]]; then
+        if ! disable_hy2_port_hopping "${previous_hop_port:-$port}"; then
+            warn "关闭原有端口跳跃规则失败，正在回滚。"
+            rollback_hysteria2_creation "$port" "$service_was_active" "$node_existed" \
+                "$previous_hop_enabled" "$previous_hop_port" "$cleanup_tls"
+            return 1
+        fi
+        if ! uri=$(save_modified_node_info "hysteria2" "hysteria2" "no" ""); then
+            warn "写入端口跳跃关闭状态失败，正在回滚。"
+            rollback_hysteria2_creation "$port" "$service_was_active" "$node_existed" \
+                "$previous_hop_enabled" "$previous_hop_port" "$cleanup_tls"
+            return 1
+        fi
+    fi
+    clear_node_state_backup
+    if is_service_active; then
+        wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
+            "$ACME_CERT_WAIT_TIMEOUT" || true
+    else
+        notice "服务当前未运行，已跳过证书签发等待。"
+    fi
     echo
-    ok "Hysteria2 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    if is_service_active; then
+        ok "Hysteria2 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    else
+        ok "Hysteria2 节点已写入 ${CONFIG_FILE}。"
+        notice "服务当前未运行，节点将在下次启动时生效。"
+    fi
     echo "---------- Hysteria2 节点信息 ----------"
     echo -e "${green}${uri}${none}"
     echo "---------------------------------------"
     echo "Server：${TLS_NODE_DOMAIN}"
     echo "Port：${port}/UDP"
+    if [[ "$hop_requested" -eq 1 ]]; then
+        echo "Port hopping：${HY2_PORT_HOP_RANGE}/UDP"
+    else
+        echo "Port hopping：关闭"
+    fi
     echo "SNI：${TLS_NODE_DOMAIN}"
     echo "Password：${password}"
     echo "Masquerade：https://www.python.org/"
@@ -3905,7 +5311,7 @@ EOF
     echo
     notice "证书由 ${TLS_NODE_CERT_TAG} 自动申请和续期；首次启动后请查看 ACME 日志确认签发完成。"
     notice "证书组：${TLS_NODE_CERT_TAG}（*.${TLS_NODE_CERT_BASE}）"
-    notice "请确认 VPS 防火墙和云安全组已放行 UDP ${port}。"
+    print_hysteria2_hop_notice "$port" "$hop_requested"
     notice "节点配置备份位于 ${LAST_CONFIG_BACKUP}"
 }
 
@@ -3960,6 +5366,11 @@ generate_vless_ws_tls() {
     prepare_tls_node_context "vless-ws-tls" "yes" "2053" || return 1
 
     patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.vless-ws-tls.XXXXXX") || return 1
+    if ! backup_node_state; then
+        rm -f -- "$patch_file"
+        warn "备份节点状态失败，已取消创建 VLESS WS TLS 节点。"
+        return 1
+    fi
     cat >"$patch_file" <<EOF
 {
   "type": "vless",
@@ -3987,24 +5398,39 @@ generate_vless_ws_tls() {
 }
 EOF
 
-    if ! apply_tls_inbound_patch "$patch_file"; then
-        rm -f -- "$patch_file"
-        return 1
-    fi
-    rm -f -- "$patch_file"
-
     client_endpoint="${preferred_domain:-$TLS_NODE_DOMAIN}"
     encoded_path=$(url_encode "$ws_path")
     uri="vless://${uuid}@${client_endpoint}:443?encryption=none&security=tls&sni=${TLS_NODE_DOMAIN}&fp=chrome&type=ws&host=${TLS_NODE_DOMAIN}&path=${encoded_path}#VLESS_WS"
-    save_node_state "vless-ws-tls" "vless-ws-tls" "$TLS_NODE_DOMAIN" "2053" "tcp" \
+    if ! save_node_state "vless-ws-tls" "vless-ws-tls" "$TLS_NODE_DOMAIN" "2053" "tcp" \
         "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
         "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
-        "$TLS_NODE_ORIGIN_PORT" "$preferred_domain" "$uri" || true
-    wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
-        "$ACME_CERT_WAIT_TIMEOUT" || true
+        "$TLS_NODE_ORIGIN_PORT" "$preferred_domain" "$uri"; then
+        rm -f -- "$patch_file"
+        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        return 1
+    fi
+    if ! apply_tls_inbound_patch "$patch_file"; then
+        rm -f -- "$patch_file"
+        restore_failed_tls_state
+        return 1
+    fi
+    rm -f -- "$patch_file"
+    clear_node_state_backup
+    if is_service_active; then
+        wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
+            "$ACME_CERT_WAIT_TIMEOUT" || true
+    else
+        notice "服务当前未运行，已跳过证书签发等待。"
+    fi
 
     echo
-    ok "VLESS WS TLS 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    if is_service_active; then
+        ok "VLESS WS TLS 节点已写入 ${CONFIG_FILE}，服务已重启。"
+    else
+        ok "VLESS WS TLS 节点已写入 ${CONFIG_FILE}。"
+        notice "服务当前未运行，节点将在下次启动时生效。"
+    fi
     echo "---------- VLESS WS TLS 节点信息 ----------"
     echo -e "${green}${uri}${none}"
     echo "-------------------------------------------"

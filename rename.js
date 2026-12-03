@@ -51,7 +51,7 @@ const specialRegex = [
   /(\d\.)?\d+×/,                          // 匹配倍率（如 2×、1.5×）
   /IPLC|IEPL|Kern|Pro|Std|Exp|Game|Buy|中转|家宽|专线|anytls|hy2|ss2022|reality|cdn/i,  // 特殊线路及协议类型
 ];
-const protocolSpecialTags = ["「anytls」", "「ss2022」", "「reality」", "「hy2」", "「cdn」"];
+const protocolSpecialTags = ["「reality」","「anytls」", "「hy2」", "「cdn」","「ss2022」"];
 
 const nameclear = /(群|邀请|返利|循环|官网|到期|机场|版本|备用|过期|邮箱|工单|余额|失联|邮件|通知|频道|AFF|TOTAL|EXPIRE|EMAIL|Panel)/i;
 
