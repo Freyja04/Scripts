@@ -5,11 +5,10 @@
 ^https:\/\/api\.wetalkapp\.com\/app\/getInviteCode url script-response-body https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/wetalk.js
 
 [task_local]
- 32 0 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/wetalk.js, tag=WeTalk签到, enabled=true
+32 0 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/wetalk.js, tag=WeTalk签到, enabled=true
 
 [MITM]
 hostname = api.wetalkapp.com
-
 */
 
 function MD5(string) {
