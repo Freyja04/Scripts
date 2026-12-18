@@ -40,9 +40,11 @@ green=$'\e[92m'
 yellow=$'\e[93m'
 cyan=$'\e[96m'
 none=$'\e[0m'
+ROW_SEP=$'\x1f'
 
 WORK_DIR=""
 SB_TEMP_DIR=""
+SB_PY_HELPER=""
 DOWNLOADED_BIN=""
 DOWNLOADED_VERSION=""
 LATEST_CACHE=""
@@ -220,7 +222,7 @@ restore_node_state_backup() {
 
 restore_failed_tls_state() {
     if [[ -n "${TLS_NODE_PREVIOUS_DOMAIN:-}" ]] ||
-        node_state_tool get-field "${TLS_NODE_TAG:-}" "domain" >/dev/null 2>&1; then
+        node_state_tool has-domain "${TLS_NODE_TAG:-}" >/dev/null 2>&1; then
         restore_node_state_backup ||
             warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
     fi
@@ -934,114 +936,26 @@ ensure_python3() {
     fi
 }
 
-certificate_cache_check() {
-    local data_directory="$1"
-    local domain="$2"
-    local base_domain="$3"
-
-    [[ -d "$data_directory" ]] || return 1
-
-    run_as_root python3 - "$data_directory" "$domain" "$base_domain" <<'PY'
-import os
-import ssl
-import sys
-import tempfile
-import time
-from pathlib import Path
-
-data_directory = Path(sys.argv[1])
-domain = sys.argv[2]
-base_domain = sys.argv[3]
-wildcard = f"*.{base_domain}"
-
-
-def cert_matches(cert):
-    sans = [value for kind, value in cert.get("subjectAltName", ()) if kind == "DNS"]
-    for san in sans:
-        if san == domain:
-            return True
-        if san == wildcard:
-            prefix = domain[: -(len(base_domain) + 1)]
-            if prefix and "." not in prefix and domain.endswith("." + base_domain):
-                return True
-    return False
-
-
-def load_certificate(path):
-    try:
-        return ssl._ssl._test_decode_cert(str(path))
-    except Exception:
-        pass
-
-    try:
-        pem = path.read_text(encoding="ascii", errors="ignore")
-    except Exception:
-        return None
-    begin = "-----BEGIN CERTIFICATE-----"
-    end = "-----END CERTIFICATE-----"
-    start = pem.find(begin)
-    finish = pem.find(end, start + len(begin))
-    if start < 0 or finish < 0:
-        return None
-    first_cert = pem[start : finish + len(end)] + "\n"
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="ascii", delete=False) as temp:
-            temp.write(first_cert)
-            temporary_path = temp.name
-        return ssl._ssl._test_decode_cert(temporary_path)
-    except Exception:
-        return None
-    finally:
-        if temporary_path:
-            try:
-                os.unlink(temporary_path)
-            except FileNotFoundError:
-                pass
-
-
-for certificate_path in data_directory.rglob("*.crt"):
-    certificate = load_certificate(certificate_path)
-    if not certificate or not cert_matches(certificate):
-        continue
-    try:
-        expires = ssl.cert_time_to_seconds(certificate["notAfter"])
-    except Exception:
-        continue
-    if expires <= time.time():
-        continue
-    print(f"CERT_OK\t{certificate_path}\t{certificate['notAfter']}")
-    sys.exit(0)
-
-sys.exit(1)
-PY
-}
-
 wait_for_acme_certificate() {
     local certificate_group="$1"
     local domain="$2"
     local timeout="${3:-60}"
-    local data_directory
-    local base_domain
-    local deadline
     local result
+    local status
+    local not_after
 
-    data_directory=$(config_tool cert-data-dir "$certificate_group" 2>/dev/null || true)
-    base_domain=$(config_tool cert-base "$certificate_group" 2>/dev/null || true)
-    if [[ -z "$data_directory" || -z "$base_domain" ]]; then
+    notice "正在检查 ACME 证书签发状态（最多等待 ${timeout} 秒）..."
+    result=$(config_tool wait-acme "$certificate_group" "$domain" "$timeout" 2>/dev/null)
+    status=$?
+    if [[ "$status" -eq 0 ]]; then
+        IFS="$ROW_SEP" read -r _ _ not_after <<<"$result"
+        ok "证书已签发：${not_after}"
+        return 0
+    fi
+    if [[ "$status" -eq 2 ]]; then
         warn "无法读取证书组 ${certificate_group} 的缓存配置。"
         return 1
     fi
-
-    notice "正在检查 ACME 证书签发状态（最多等待 ${timeout} 秒）..."
-    deadline=$((SECONDS + timeout))
-    while ((SECONDS < deadline)); do
-        if result=$(certificate_cache_check "$data_directory" "$domain" "$base_domain"); then
-            ok "证书已签发：$(printf '%s' "$result" | cut -f3)"
-            return 0
-        fi
-        sleep 2
-    done
     warn "未在 ${timeout} 秒内确认 ${domain} 的证书签发，请检查证书管理中的 ACME 日志。"
     return 1
 }
@@ -1162,618 +1076,75 @@ is_valid_email() {
     [[ "${1:-}" =~ ^[A-Za-z0-9._%+-]+@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
 }
 
-config_tool() {
-    local action="$1"
-    shift
+ensure_python_helper() {
+    local helper_file
 
-    run_as_root python3 - "$CONFIG_FILE" "$action" "$@" <<'PY'
+    if [[ -n "$SB_PY_HELPER" && -f "$SB_PY_HELPER" ]]; then
+        return 0
+    fi
+    ensure_temp_dir || return 1
+    helper_file="${SB_TEMP_DIR}/helper.py"
+    if [[ ! -f "$helper_file" ]]; then
+        rm -f -- "$helper_file"
+        if ! cat >"$helper_file" <<'SB_HELPER_PY'
 import json
 import os
+import ssl
 import stat
 import sys
 import tempfile
-from pathlib import Path
-
-config_path = Path(sys.argv[1])
-action = sys.argv[2]
-args = sys.argv[3:]
-
-
-def fail(message):
-    print(message, file=sys.stderr)
-    sys.exit(1)
-
-
-def load_config():
-    if not config_path.exists() or config_path.stat().st_size == 0:
-        fail(f"配置文件不存在：{config_path}")
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        fail(f"读取配置失败：{exc}")
-    if not isinstance(config, dict):
-        fail("配置文件根节点必须是 JSON 对象")
-    return config
-
-
-def providers_of(config):
-    providers = config.get("certificate_providers", [])
-    if not isinstance(providers, list):
-        fail("certificate_providers 必须是数组")
-    return providers
-
-
-def provider_by_tag(config, tag):
-    for provider in providers_of(config):
-        if isinstance(provider, dict) and provider.get("tag") == tag:
-            return provider
-    fail(f"未找到证书组：{tag}")
-
-
-def inbound_by_tag(config, tag):
-    inbounds = config.get("inbounds", [])
-    if not isinstance(inbounds, list):
-        fail("inbounds 必须是数组")
-    for inbound in inbounds:
-        if isinstance(inbound, dict) and inbound.get("tag") == tag:
-            return inbound
-    fail(f"未找到节点：{tag}")
-
-
-def provider_base(provider):
-    domains = provider.get("domain", [])
-    if not isinstance(domains, list) or not domains:
-        return ""
-    domain = str(domains[0])
-    return domain[2:] if domain.startswith("*.") else domain
-
-
-def inbound_provider(inbound):
-    tls = inbound.get("tls")
-    if isinstance(tls, dict):
-        return tls.get("certificate_provider", "")
-    return ""
-
-
-def inbound_network(inbound):
-    inbound_type = str(inbound.get("type", "")).lower()
-    if inbound_type in {"hysteria2", "tuic"}:
-        return "udp"
-    network = inbound.get("network")
-    return str(network).lower() if network else "tcp"
-
-
-def write_config(config):
-    mode = stat.S_IMODE(config_path.stat().st_mode)
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".config.", dir=str(config_path.parent)
-    )
-    try:
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as config_file:
-            json.dump(config, config_file, ensure_ascii=False, indent=2)
-            config_file.write("\n")
-        os.chmod(temporary_name, mode)
-        os.replace(temporary_name, config_path)
-    except Exception:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
-
-
-if action == "list-certs":
-    config = load_config()
-    inbounds = config.get("inbounds", [])
-    for provider in providers_of(config):
-        if not isinstance(provider, dict) or provider.get("type") != "acme":
-            continue
-        tag = str(provider.get("tag", ""))
-        base = provider_base(provider)
-        email = str(provider.get("email", ""))
-        data_directory = str(provider.get("data_directory", ""))
-        references = []
-        if isinstance(inbounds, list):
-            references = [
-                str(inbound.get("tag", ""))
-                for inbound in inbounds
-                if isinstance(inbound, dict) and inbound_provider(inbound) == tag
-            ]
-        print(tag, base, email, data_directory, ",".join(references), sep="\t")
-elif action == "cert-token":
-    config = load_config()
-    provider = provider_by_tag(config, args[0])
-    challenge = provider.get("dns01_challenge", {})
-    if not isinstance(challenge, dict):
-        fail("证书组未配置 dns01_challenge")
-    token = challenge.get("api_token", "")
-    if not token:
-        fail("证书组未保存 Cloudflare API Token")
-    print(token)
-elif action == "cert-base":
-    config = load_config()
-    print(provider_base(provider_by_tag(config, args[0])))
-elif action == "cert-wildcard":
-    config = load_config()
-    provider = provider_by_tag(config, args[0])
-    domains = provider.get("domain", [])
-    print(
-        "yes"
-        if isinstance(domains, list)
-        and any(isinstance(domain, str) and domain.startswith("*.") for domain in domains)
-        else "no"
-    )
-elif action == "cert-email":
-    config = load_config()
-    print(provider_by_tag(config, args[0]).get("email", ""))
-elif action == "cert-data-dir":
-    config = load_config()
-    print(provider_by_tag(config, args[0]).get("data_directory", ""))
-elif action == "cert-tag-by-base":
-    config = load_config()
-    base = args[0]
-    for provider in providers_of(config):
-        if isinstance(provider, dict) and provider.get("type") == "acme" and provider_base(provider) == base:
-            print(provider.get("tag", ""))
-            break
-elif action == "node-domain":
-    config = load_config()
-    inbounds = config.get("inbounds", [])
-    if isinstance(inbounds, list):
-        for inbound in inbounds:
-            if isinstance(inbound, dict) and inbound.get("tag") == args[0]:
-                tls = inbound.get("tls", {})
-                if isinstance(tls, dict):
-                    print(tls.get("server_name", ""))
-                break
-elif action == "list-inbounds":
-    config = load_config()
-    inbounds = config.get("inbounds", [])
-    if isinstance(inbounds, list):
-        for inbound in inbounds:
-            if not isinstance(inbound, dict):
-                continue
-            tls = inbound.get("tls", {})
-            server_name = tls.get("server_name", "") if isinstance(tls, dict) else ""
-            print(
-                str(inbound.get("tag", "")),
-                str(inbound.get("type", "")),
-                str(inbound.get("listen_port", "")),
-                inbound_network(inbound),
-                str(server_name),
-                inbound_provider(inbound),
-                sep="\t",
-            )
-elif action == "list-modifiable-nodes":
-    config = load_config()
-    inbounds = config.get("inbounds", [])
-    if isinstance(inbounds, list):
-        for inbound in inbounds:
-            if not isinstance(inbound, dict):
-                continue
-            inbound_type = str(inbound.get("type", "")).lower()
-            kind = ""
-            detail = ""
-            if inbound_type == "hysteria2":
-                kind = "hysteria2"
-                obfs = inbound.get("obfs")
-                if isinstance(obfs, dict) and obfs.get("type"):
-                    detail = str(obfs.get("type"))
-                else:
-                    detail = "关闭"
-            elif inbound_type == "vless":
-                tls = inbound.get("tls")
-                reality = tls.get("reality") if isinstance(tls, dict) else None
-                if isinstance(reality, dict) and reality.get("enabled") is True:
-                    kind = "reality"
-                    handshake = reality.get("handshake")
-                    if isinstance(handshake, dict):
-                        detail = str(handshake.get("server", ""))
-            if not kind:
-                continue
-            print(
-                str(inbound.get("tag", "")),
-                inbound_type,
-                str(inbound.get("listen_port", "")),
-                inbound_network(inbound),
-                kind,
-                detail,
-                sep="\t",
-            )
-elif action == "reality-info":
-    config = load_config()
-    inbound = inbound_by_tag(config, args[0])
-    if str(inbound.get("type", "")).lower() != "vless":
-        fail("节点不是 VLESS 类型")
-    tls = inbound.get("tls")
-    reality = tls.get("reality") if isinstance(tls, dict) else None
-    handshake = reality.get("handshake") if isinstance(reality, dict) else None
-    if not isinstance(handshake, dict) or reality.get("enabled") is not True:
-        fail("节点未启用 Reality")
-    print(
-        str(handshake.get("server", "")),
-        str(handshake.get("server_port", 443)),
-        sep="\t",
-    )
-elif action == "update-reality-domain":
-    config = load_config()
-    tag, domain = args[:2]
-    inbound = inbound_by_tag(config, tag)
-    if str(inbound.get("type", "")).lower() != "vless":
-        fail("节点不是 VLESS 类型")
-    tls = inbound.get("tls")
-    reality = tls.get("reality") if isinstance(tls, dict) else None
-    handshake = reality.get("handshake") if isinstance(reality, dict) else None
-    if not isinstance(handshake, dict) or reality.get("enabled") is not True:
-        fail("节点未启用 Reality")
-    if not domain:
-        fail("握手域名不能为空")
-    tls["server_name"] = domain
-    handshake["server"] = domain
-    try:
-        write_config(config)
-    except Exception as exc:
-        fail(f"写入配置失败：{exc}")
-elif action == "hysteria2-obfs-info":
-    config = load_config()
-    inbound = inbound_by_tag(config, args[0])
-    if str(inbound.get("type", "")).lower() != "hysteria2":
-        fail("节点不是 Hysteria2 类型")
-    obfs = inbound.get("obfs")
-    if (
-        isinstance(obfs, dict)
-        and obfs.get("type")
-        and obfs.get("password")
-    ):
-        print("yes", str(obfs.get("type")), str(obfs.get("password")), sep="\t")
-    else:
-        print("no", "", "", sep="\t")
-elif action == "update-hysteria2-obfs":
-    config = load_config()
-    tag, mode, requested_type, requested_password = args[:4]
-    inbound = inbound_by_tag(config, tag)
-    if str(inbound.get("type", "")).lower() != "hysteria2":
-        fail("节点不是 Hysteria2 类型")
-    if requested_type and requested_type not in {"salamander", "gecko"}:
-        fail(f"不支持的 Hysteria2 混淆类型：{requested_type}")
-    obfs = inbound.get("obfs")
-    existing = obfs if isinstance(obfs, dict) else {}
-    existing_type = str(existing.get("type", ""))
-    existing_password = str(existing.get("password", ""))
-
-    if mode == "enable":
-        if existing_type and existing_password:
-            fail("Hysteria2 混淆已经启用")
-        if not requested_type or not requested_password:
-            fail("启用混淆需要类型和密码")
-        inbound["obfs"] = {
-            "type": requested_type,
-            "password": requested_password,
-        }
-    elif mode == "type":
-        if not existing_type or not existing_password:
-            fail("Hysteria2 混淆尚未启用")
-        if not requested_type:
-            fail("混淆类型不能为空")
-        inbound["obfs"] = {
-            **existing,
-            "type": requested_type,
-            "password": existing_password,
-        }
-    elif mode == "rotate":
-        if not existing_type or not existing_password:
-            fail("Hysteria2 混淆尚未启用")
-        if not requested_password:
-            fail("新的混淆密码不能为空")
-        inbound["obfs"] = {
-            **existing,
-            "type": existing_type,
-            "password": requested_password,
-        }
-    elif mode == "disable":
-        inbound.pop("obfs", None)
-    else:
-        fail(f"未知 Hysteria2 混淆操作：{mode}")
-    try:
-        write_config(config)
-    except Exception as exc:
-        fail(f"写入配置失败：{exc}")
-elif action == "inbound-info":
-    config = load_config()
-    tag = args[0]
-    inbounds = config.get("inbounds", [])
-    if isinstance(inbounds, list):
-        for inbound in inbounds:
-            if not isinstance(inbound, dict) or inbound.get("tag") != tag:
-                continue
-            tls = inbound.get("tls", {})
-            server_name = tls.get("server_name", "") if isinstance(tls, dict) else ""
-            print(
-                str(inbound.get("tag", "")),
-                str(inbound.get("type", "")),
-                str(inbound.get("listen_port", "")),
-                inbound_network(inbound),
-                str(server_name),
-                inbound_provider(inbound),
-                sep="\t",
-            )
-            break
-elif action == "has-inbound":
-    config = load_config()
-    tag = args[0]
-    inbounds = config.get("inbounds", [])
-    found = any(
-        isinstance(inbound, dict) and inbound.get("tag") == tag
-        for inbound in inbounds
-    ) if isinstance(inbounds, list) else False
-    print("yes" if found else "no")
-elif action == "port-in-use":
-    config = load_config()
-    tag = args[0]
-    port = int(args[1])
-    network = args[2].lower()
-    inbounds = config.get("inbounds", [])
-    found = False
-    if isinstance(inbounds, list):
-        for inbound in inbounds:
-            if not isinstance(inbound, dict) or inbound.get("tag") == tag:
-                continue
-            try:
-                occupied_port = int(inbound.get("listen_port", 0))
-            except (TypeError, ValueError):
-                continue
-            if occupied_port == port and inbound_network(inbound) == network:
-                found = True
-                break
-    print("yes" if found else "no")
-elif action == "domain-in-use":
-    config = load_config()
-    inbounds = config.get("inbounds", [])
-    found = False
-    if isinstance(inbounds, list):
-        for inbound in inbounds:
-            if not isinstance(inbound, dict):
-                continue
-            tls = inbound.get("tls", {})
-            if isinstance(tls, dict) and tls.get("server_name") == args[0]:
-                found = True
-                break
-    print("yes" if found else "no")
-elif action == "upsert-cert":
-    config = load_config()
-    patch_file = Path(args[0])
-    try:
-        patch = json.loads(patch_file.read_text(encoding="utf-8"))
-    except Exception as exc:
-        fail(f"读取证书组配置失败：{exc}")
-    if not isinstance(patch, dict) or not patch.get("tag"):
-        fail("证书组配置必须包含 tag")
-    providers = providers_of(config)
-    for index, provider in enumerate(providers):
-        if isinstance(provider, dict) and provider.get("tag") == patch["tag"]:
-            providers[index] = patch
-            break
-    else:
-        providers.append(patch)
-    config["certificate_providers"] = providers
-    try:
-        write_config(config)
-    except Exception as exc:
-        fail(f"写入配置失败：{exc}")
-elif action == "delete-cert":
-    config = load_config()
-    tag = args[0]
-    inbounds = config.get("inbounds", [])
-    references = []
-    if isinstance(inbounds, list):
-        references = [
-            str(inbound.get("tag", ""))
-            for inbound in inbounds
-            if isinstance(inbound, dict) and inbound_provider(inbound) == tag
-        ]
-    if references:
-        fail(f"证书组仍被节点引用：{', '.join(references)}")
-    providers = providers_of(config)
-    remaining = [
-        provider
-        for provider in providers
-        if not (isinstance(provider, dict) and provider.get("tag") == tag)
-    ]
-    if len(remaining) == len(providers):
-        fail(f"未找到证书组：{tag}")
-    config["certificate_providers"] = remaining
-    try:
-        write_config(config)
-    except Exception as exc:
-        fail(f"写入配置失败：{exc}")
-elif action == "delete-inbound":
-    config = load_config()
-    tag = args[0]
-    inbounds = config.get("inbounds", [])
-    if not isinstance(inbounds, list):
-        fail("inbounds 必须是数组")
-    remaining = [
-        inbound
-        for inbound in inbounds
-        if not (isinstance(inbound, dict) and inbound.get("tag") == tag)
-    ]
-    if len(remaining) == len(inbounds):
-        fail(f"未找到节点：{tag}")
-    config["inbounds"] = remaining
-    try:
-        write_config(config)
-    except Exception as exc:
-        fail(f"写入配置失败：{exc}")
-else:
-    fail(f"未知配置操作：{action}")
-PY
-}
-
-node_state_tool() {
-    local action="$1"
-    shift
-
-    run_as_root python3 - "$NODE_STATE_FILE" "$action" "$@" <<'PY'
-import json
-import os
-import sys
-import tempfile
-from pathlib import Path
-
-state_path = Path(sys.argv[1])
-action = sys.argv[2]
-args = sys.argv[3:]
-
-
-def fail(message):
-    print(message, file=sys.stderr)
-    sys.exit(1)
-
-
-def load_state():
-    if not state_path.exists() or state_path.stat().st_size == 0:
-        return {"version": 1, "nodes": {}}
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        fail(f"读取节点状态失败：{exc}")
-    if not isinstance(state, dict):
-        fail("节点状态文件根节点必须是 JSON 对象")
-    if not isinstance(state.get("nodes"), dict):
-        state["nodes"] = {}
-    return state
-
-
-def write_state(state):
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".nodes.", dir=str(state_path.parent)
-    )
-    try:
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as state_file:
-            json.dump(state, state_file, ensure_ascii=False, indent=2)
-            state_file.write("\n")
-        os.chmod(temporary_name, 0o600)
-        os.replace(temporary_name, state_path)
-    except Exception:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
-
-
-if action == "upsert":
-    tag, patch_file = args[:2]
-    state = load_state()
-    try:
-        patch = json.loads(Path(patch_file).read_text(encoding="utf-8"))
-    except Exception as exc:
-        fail(f"读取节点状态补丁失败：{exc}")
-    if not isinstance(patch, dict):
-        fail("节点状态补丁必须是 JSON 对象")
-    existing = state["nodes"].get(tag, {})
-    if not isinstance(existing, dict):
-        existing = {}
-    existing.update(patch)
-    state["nodes"][tag] = existing
-    write_state(state)
-elif action == "get-field":
-    tag, field = args[:2]
-    state = load_state()
-    node = state["nodes"].get(tag, {})
-    if not isinstance(node, dict) or field not in node:
-        sys.exit(1)
-    value = node[field]
-    if isinstance(value, bool):
-        print("true" if value else "false")
-    elif value is None:
-        print("")
-    else:
-        print(value)
-elif action == "get-uri":
-    tag = args[0]
-    state = load_state()
-    node = state["nodes"].get(tag, {})
-    uri = node.get("uri", "") if isinstance(node, dict) else ""
-    if not uri:
-        fail(f"节点 {tag} 没有保存分享 URI")
-    print(uri)
-elif action == "has-uri":
-    tag = args[0]
-    state = load_state()
-    node = state["nodes"].get(tag, {})
-    print("yes" if isinstance(node, dict) and node.get("uri") else "no")
-elif action == "delete":
-    tag = args[0]
-    state = load_state()
-    if tag not in state["nodes"]:
-        fail(f"节点状态不存在：{tag}")
-    del state["nodes"][tag]
-    write_state(state)
-elif action == "list":
-    state = load_state()
-    for tag, node in state["nodes"].items():
-        if not isinstance(node, dict):
-            continue
-        print(
-            tag,
-            str(node.get("type", "")),
-            str(node.get("domain", "")),
-            str(node.get("port", "")),
-            str(node.get("certificate_group", "")),
-            str(node.get("preferred_domain", "")),
-            sep="\t",
-        )
-elif action == "list-pending":
-    state = load_state()
-    for tag, node in state["nodes"].items():
-        if not isinstance(node, dict) or node.get("cleanup_pending") is not True:
-            continue
-        print(
-            tag,
-            str(node.get("type", "")),
-            str(node.get("domain", "")),
-            str(node.get("certificate_group", "")),
-            str(node.get("base_domain", "")),
-            str(node.get("record_id", "")),
-            "true" if node.get("proxied") is True else "false",
-            sep="\t",
-        )
-else:
-    fail(f"未知节点状态操作：{action}")
-PY
-}
-
-prepare_modified_node_state() {
-    local tag="$1"
-    local kind="$2"
-    local patch_file="$3"
-    local hop_enabled="${4:-}"
-    local hop_range="${5:-}"
-
-    run_as_root python3 - \
-        "$NODE_STATE_FILE" "$CONFIG_FILE" "$tag" "$kind" "$patch_file" \
-        "$hop_enabled" "$hop_range" <<'PY'
-import json
-import os
-import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-state_path = Path(sys.argv[1])
-config_path = Path(sys.argv[2])
-tag = sys.argv[3]
-kind = sys.argv[4]
-patch_path = Path(sys.argv[5])
-hop_enabled_arg = sys.argv[6].lower()
-hop_range_arg = sys.argv[7]
+API = "https://api.cloudflare.com/client/v4"
+SEP = "\x1f"
+CONFIG_PATH = Path("/etc/sing-box/config.json")
+STATE_PATH = Path("/var/lib/sing-box/nodes.json")
 
 
-def fail(message):
-    print(message, file=sys.stderr)
-    sys.exit(1)
+class ToolError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def fail(message, code=1):
+    raise ToolError(message, code)
+
+
+def emit(*values):
+    print(*values, sep=SEP)
+
+
+def read_fields():
+    raw = sys.stdin.buffer.read()
+    parts = raw.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return [part.decode("utf-8") for part in parts]
+
+
+def atomic_write_json(path, value, mode, prefix, create_parent=False):
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    file_descriptor, temporary_name = tempfile.mkstemp(prefix=prefix, dir=str(path.parent))
+    try:
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as output:
+            json.dump(value, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+        os.chmod(temporary_name, mode)
+        os.replace(temporary_name, path)
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_json(path, label):
@@ -1786,14 +1157,286 @@ def load_json(path, label):
     return value
 
 
-def find_inbound(config):
+def empty_config():
+    return {
+        "log": {"level": "info", "timestamp": True},
+        "inbounds": [],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+    }
+
+
+def load_config():
+    if not CONFIG_PATH.exists() or CONFIG_PATH.stat().st_size == 0:
+        fail(f"配置文件不存在：{CONFIG_PATH}")
+    try:
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        fail(f"读取配置失败：{exc}")
+    if not isinstance(config, dict):
+        fail("配置文件根节点必须是 JSON 对象")
+    return config
+
+
+def write_config(config):
+    mode = stat.S_IMODE(CONFIG_PATH.stat().st_mode) if CONFIG_PATH.exists() else 0o640
+    try:
+        atomic_write_json(CONFIG_PATH, config, mode, ".config.")
+    except Exception as exc:
+        fail(f"写入配置失败：{exc}")
+
+
+def load_state():
+    if not STATE_PATH.exists() or STATE_PATH.stat().st_size == 0:
+        return {"version": 1, "nodes": {}}
+    try:
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        fail(f"读取节点状态失败：{exc}")
+    if not isinstance(state, dict):
+        fail("节点状态文件根节点必须是 JSON 对象")
+    if not isinstance(state.get("nodes"), dict):
+        state["nodes"] = {}
+    return state
+
+
+def write_state(state):
+    try:
+        atomic_write_json(STATE_PATH, state, 0o600, ".nodes.", create_parent=True)
+    except Exception as exc:
+        fail(f"写入节点状态失败：{exc}")
+
+
+def providers_of(config):
+    providers = config.get("certificate_providers", [])
+    if not isinstance(providers, list):
+        fail("certificate_providers 必须是数组")
+    return providers
+
+
+def acme_providers(config):
+    return [
+        provider for provider in providers_of(config)
+        if isinstance(provider, dict) and provider.get("type") == "acme"
+    ]
+
+
+def find_provider(config, tag):
+    return next(
+        (provider for provider in providers_of(config)
+         if isinstance(provider, dict) and provider.get("tag") == tag),
+        None,
+    )
+
+
+def provider_by_tag(config, tag):
+    provider = find_provider(config, tag)
+    if provider is None:
+        fail(f"未找到证书组：{tag}")
+    return provider
+
+
+def inbounds_of(config):
     inbounds = config.get("inbounds", [])
     if not isinstance(inbounds, list):
         fail("inbounds 必须是数组")
-    for inbound in inbounds:
-        if isinstance(inbound, dict) and inbound.get("tag") == tag:
-            return inbound
-    fail(f"未找到节点：{tag}")
+    return inbounds
+
+
+def find_inbound(config, tag):
+    return next(
+        (inbound for inbound in inbounds_of(config)
+         if isinstance(inbound, dict) and inbound.get("tag") == tag),
+        None,
+    )
+
+
+def inbound_by_tag(config, tag):
+    inbound = find_inbound(config, tag)
+    if inbound is None:
+        fail(f"未找到节点：{tag}")
+    return inbound
+
+
+def provider_base(provider):
+    domains = provider.get("domain", [])
+    domain = str(domains[0]) if isinstance(domains, list) and domains else ""
+    return domain[2:] if domain.startswith("*.") else domain
+
+
+def inbound_provider(inbound):
+    tls = inbound.get("tls")
+    if isinstance(tls, dict):
+        return tls.get("certificate_provider", "")
+    return ""
+
+
+def inbound_server_name(inbound):
+    tls = inbound.get("tls")
+    return str(tls.get("server_name", "")) if isinstance(tls, dict) else ""
+
+
+def active_reality(inbound):
+    tls = inbound.get("tls")
+    reality = tls.get("reality") if isinstance(tls, dict) else None
+    handshake = reality.get("handshake") if isinstance(reality, dict) else None
+    if not isinstance(handshake, dict) or reality.get("enabled") is not True:
+        return None, None
+    return tls, handshake
+
+
+def hysteria_obfs(inbound):
+    obfs = inbound.get("obfs")
+    if isinstance(obfs, dict) and obfs.get("type") and obfs.get("password"):
+        return obfs
+    return None
+
+
+def inbound_network(inbound):
+    inbound_type = str(inbound.get("type", "")).lower()
+    if inbound_type in {"hysteria2", "tuic"}:
+        return "udp"
+    network = inbound.get("network")
+    return str(network).lower() if network else "tcp"
+
+
+def field_text(node, field):
+    if not isinstance(node, dict) or field not in node:
+        return ""
+    value = node[field]
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cert_matches(cert, domain, base_domain):
+    wildcard = f"*.{base_domain}"
+    sans = [value for kind, value in cert.get("subjectAltName", ()) if kind == "DNS"]
+    for san in sans:
+        if san == domain:
+            return True
+        if san == wildcard:
+            prefix = domain[: -(len(base_domain) + 1)]
+            if prefix and "." not in prefix and domain.endswith("." + base_domain):
+                return True
+    return False
+
+
+def load_certificate(path):
+    try:
+        return ssl._ssl._test_decode_cert(str(path))
+    except Exception:
+        pass
+    try:
+        pem = path.read_text(encoding="ascii", errors="ignore")
+    except Exception:
+        return None
+    begin = "-----BEGIN CERTIFICATE-----"
+    end = "-----END CERTIFICATE-----"
+    start = pem.find(begin)
+    finish = pem.find(end, start + len(begin))
+    if start < 0 or finish < 0:
+        return None
+    first_cert = pem[start : finish + len(end)] + "\n"
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="ascii", delete=False) as temp:
+            temp.write(first_cert)
+            temporary_path = temp.name
+        return ssl._ssl._test_decode_cert(temporary_path)
+    except Exception:
+        return None
+    finally:
+        if temporary_path:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+
+
+def find_valid_certificate(data_directory, domain, base_domain):
+    if not data_directory:
+        return None
+    directory = Path(data_directory)
+    if not directory.is_dir():
+        return None
+    for certificate_path in directory.rglob("*.crt"):
+        certificate = load_certificate(certificate_path)
+        if not certificate or not cert_matches(certificate, domain, base_domain):
+            continue
+        try:
+            expires = ssl.cert_time_to_seconds(certificate["notAfter"])
+        except Exception:
+            continue
+        if expires <= time.time():
+            continue
+        return certificate_path, certificate["notAfter"]
+    return None
+
+
+def cert_references(config, tag):
+    inbounds = config.get("inbounds", [])
+    if not isinstance(inbounds, list):
+        return []
+    return [
+        str(inbound.get("tag", "")) for inbound in inbounds
+        if isinstance(inbound, dict) and inbound_provider(inbound) == tag
+    ]
+
+
+def provider_token(provider):
+    challenge = provider.get("dns01_challenge")
+    if not isinstance(challenge, dict):
+        return ""
+    return str(challenge.get("api_token", ""))
+
+
+def merge_inbound_config(patch):
+    try:
+        if CONFIG_PATH.exists() and CONFIG_PATH.stat().st_size > 0:
+            config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        else:
+            config = empty_config()
+        if not isinstance(config, dict):
+            raise ValueError("配置文件根节点必须是 JSON 对象")
+        inbounds = config.setdefault("inbounds", [])
+        if not isinstance(inbounds, list):
+            raise ValueError("inbounds 必须是数组")
+        tag = patch.get("tag")
+        port = int(patch["listen_port"])
+        patch_network = inbound_network(patch)
+        for inbound in inbounds:
+            if not isinstance(inbound, dict):
+                continue
+            if (inbound.get("tag") != tag
+                    and inbound.get("listen_port") == port
+                    and inbound_network(inbound) == patch_network):
+                occupied_by = inbound.get("tag", "未命名节点")
+                raise ValueError(
+                    f"{patch_network.upper()} 监听端口 {port} 已被节点 {occupied_by} 占用"
+                )
+        for index, inbound in enumerate(inbounds):
+            if isinstance(inbound, dict) and inbound.get("tag") == tag:
+                inbounds[index] = patch
+                break
+        else:
+            inbounds.append(patch)
+        outbounds = config.setdefault("outbounds", [])
+        if not isinstance(outbounds, list):
+            raise ValueError("outbounds 必须是数组")
+        if not outbounds:
+            config["outbounds"] = [{"type": "direct", "tag": "direct"}]
+        mode = stat.S_IMODE(CONFIG_PATH.stat().st_mode) if CONFIG_PATH.exists() else 0o640
+        atomic_write_json(CONFIG_PATH, config, mode, ".config.")
+    except ToolError:
+        raise
+    except Exception as exc:
+        fail(f"更新配置文件失败：{exc}")
 
 
 def replace_query_value(params, name, value):
@@ -1828,146 +1471,655 @@ def replace_netloc_port(netloc, port_spec):
     return f"{host}:{port_spec}"
 
 
-state = load_json(state_path, "节点状态")
-nodes = state.get("nodes", {})
-node = nodes.get(tag) if isinstance(nodes, dict) else None
-if not isinstance(node, dict):
-    fail(f"节点状态不存在：{tag}")
-uri = str(node.get("uri", ""))
-if not uri:
-    fail(f"节点 {tag} 没有保存分享 URI")
-
-config = load_json(config_path, "配置")
-inbound = find_inbound(config)
-parts = urlsplit(uri)
-params = parse_qsl(parts.query, keep_blank_values=True)
-netloc = parts.netloc
-patch = {}
-
-if kind == "reality":
-    if parts.scheme != "vless":
-        fail(f"节点 {tag} 保存的 URI 不是 VLESS URI")
-    tls = inbound.get("tls")
-    reality = tls.get("reality") if isinstance(tls, dict) else None
-    handshake = reality.get("handshake") if isinstance(reality, dict) else None
-    if not isinstance(handshake, dict):
-        fail("配置中没有 Reality 握手信息")
-    domain = str(handshake.get("server", ""))
-    if not domain:
-        fail("Reality 握手域名为空")
-    params = replace_query_value(params, "sni", domain)
-    patch["reality_handshake_domain"] = domain
-elif kind == "hysteria2":
-    if parts.scheme != "hysteria2":
-        fail(f"节点 {tag} 保存的 URI 不是 Hysteria2 URI")
-    obfs = inbound.get("obfs")
-    hop_enabled = node.get("port_hopping_enabled") is True
-    hop_range = str(node.get("port_hopping_range", ""))
-    if hop_enabled_arg in {"yes", "true", "1"}:
-        hop_enabled = True
-    elif hop_enabled_arg in {"no", "false", "0"}:
-        hop_enabled = False
-    if hop_enabled_arg in {"yes", "true", "1", "no", "false", "0"}:
-        hop_range = hop_range_arg if hop_enabled else ""
-    if hop_enabled and not hop_range:
-        fail("端口跳跃范围为空")
-    base_port = str(node.get("port", ""))
-    if not hop_enabled and not base_port:
-        fail(f"节点 {tag} 没有保存监听端口")
-    netloc = replace_netloc_port(
-        parts.netloc, hop_range if hop_enabled else base_port
-    )
-    if isinstance(obfs, dict) and obfs.get("type") and obfs.get("password"):
-        obfs_type = str(obfs.get("type"))
-        obfs_password = str(obfs.get("password"))
-        params = replace_query_value(params, "obfs", obfs_type)
-        params = replace_query_value(params, "obfs-password", obfs_password)
-        patch.update(
-            {
-                "obfs_enabled": True,
-                "obfs_type": obfs_type,
-                "obfs_password": obfs_password,
-            }
+def handle_config(action, args):
+    if action == "list-certs":
+        config = load_config()
+        for provider in acme_providers(config):
+            tag = str(provider.get("tag", ""))
+            emit(
+                tag, provider_base(provider), str(provider.get("email", "")),
+                str(provider.get("data_directory", "")),
+                ",".join(cert_references(config, tag)),
+            )
+    elif action == "cert-token":
+        provider = provider_by_tag(load_config(), args[0])
+        challenge = provider.get("dns01_challenge", {})
+        if not isinstance(challenge, dict):
+            fail("证书组未配置 dns01_challenge")
+        token = challenge.get("api_token", "")
+        if not token:
+            fail("证书组未保存 Cloudflare API Token")
+        print(token)
+    elif action == "cert-lookup":
+        base = args[0]
+        config = load_config()
+        for provider in acme_providers(config):
+            if provider_base(provider) != base:
+                continue
+            tag = str(provider.get("tag", ""))
+            emit(
+                "1", tag,
+                str(provider.get("email", "")),
+                provider_token(provider),
+                ",".join(cert_references(config, tag)),
+            )
+            return
+        emit("0", "", "", "")
+    elif action == "cert-summary":
+        provider = provider_by_tag(load_config(), args[0])
+        domains = provider.get("domain", [])
+        has_wildcard = isinstance(domains, list) and any(
+            isinstance(domain, str) and domain.startswith("*.")
+            for domain in domains
         )
-    else:
-        params = [
-            (key, value)
-            for key, value in params
-            if key not in {"obfs", "obfs-password"}
-        ]
-        patch.update(
-            {
-                "obfs_enabled": False,
-                "obfs_type": "",
-                "obfs_password": "",
-            }
+        emit(
+            "yes" if has_wildcard else "no",
+            provider_base(provider), provider_token(provider),
         )
-    patch.update(
-        {
-            "port_hopping_enabled": hop_enabled,
-            "port_hopping_range": hop_range,
+    elif action == "cert-statuses":
+        config = load_config()
+        for provider in acme_providers(config):
+            tag = str(provider.get("tag", ""))
+            base = provider_base(provider)
+            found = find_valid_certificate(
+                str(provider.get("data_directory", "")), f"health.{base}", base
+            )
+            emit(
+                tag, base, str(provider.get("email", "")),
+                "ok" if found else "none", found[1] if found else "",
+                ",".join(cert_references(config, tag)),
+            )
+    elif action == "wait-acme":
+        tag, domain, timeout_raw = args[:3]
+        timeout = int(timeout_raw)
+        try:
+            provider = provider_by_tag(load_config(), tag)
+        except ToolError:
+            raise ToolError("", 2)
+        data_directory = str(provider.get("data_directory", ""))
+        base_domain = provider_base(provider)
+        if not data_directory or not base_domain:
+            raise ToolError("", 2)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            result = find_valid_certificate(data_directory, domain, base_domain)
+            if result:
+                emit("CERT_OK", str(result[0]), result[1])
+                return
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+        raise ToolError("", 3)
+    elif action == "list-inbounds":
+        config = load_config()
+        inbounds = config.get("inbounds", [])
+        if isinstance(inbounds, list):
+            for inbound in inbounds:
+                if not isinstance(inbound, dict):
+                    continue
+                tls = inbound.get("tls", {})
+                server_name = (
+                    tls.get("server_name", "") if isinstance(tls, dict) else ""
+                )
+                emit(
+                    str(inbound.get("tag", "")), str(inbound.get("type", "")),
+                    str(inbound.get("listen_port", "")),
+                    inbound_network(inbound),
+                    str(server_name), inbound_provider(inbound),
+                )
+    elif action == "reality-info":
+        inbound = inbound_by_tag(load_config(), args[0])
+        if str(inbound.get("type", "")).lower() != "vless":
+            fail("节点不是 VLESS 类型")
+        _, handshake = active_reality(inbound)
+        if handshake is None:
+            fail("节点未启用 Reality")
+        emit(
+            str(handshake.get("server", "")),
+            str(handshake.get("server_port", 443)),
+        )
+    elif action == "update-reality-domain":
+        config = load_config()
+        tag, domain = args[:2]
+        inbound = inbound_by_tag(config, tag)
+        if str(inbound.get("type", "")).lower() != "vless":
+            fail("节点不是 VLESS 类型")
+        tls, handshake = active_reality(inbound)
+        if handshake is None:
+            fail("节点未启用 Reality")
+        if not domain:
+            fail("握手域名不能为空")
+        tls["server_name"] = domain
+        handshake["server"] = domain
+        write_config(config)
+    elif action == "hysteria2-obfs-info":
+        inbound = inbound_by_tag(load_config(), args[0])
+        if str(inbound.get("type", "")).lower() != "hysteria2":
+            fail("节点不是 Hysteria2 类型")
+        obfs = hysteria_obfs(inbound)
+        if obfs:
+            emit("yes", str(obfs.get("type")), str(obfs.get("password")))
+        else:
+            emit("no", "", "")
+    elif action == "update-hysteria2-obfs":
+        config = load_config()
+        tag, mode, requested_type, requested_password = args[:4]
+        inbound = inbound_by_tag(config, tag)
+        if str(inbound.get("type", "")).lower() != "hysteria2":
+            fail("节点不是 Hysteria2 类型")
+        if requested_type and requested_type not in {"salamander", "gecko"}:
+            fail(f"不支持的 Hysteria2 混淆类型：{requested_type}")
+        existing = hysteria_obfs(inbound) or (
+            inbound.get("obfs") if isinstance(inbound.get("obfs"), dict) else {}
+        )
+        existing_type = str(existing.get("type", ""))
+        existing_password = str(existing.get("password", ""))
+        if mode == "enable":
+            if existing_type and existing_password:
+                fail("Hysteria2 混淆已经启用")
+            if not requested_type or not requested_password:
+                fail("启用混淆需要类型和密码")
+            inbound["obfs"] = {"type": requested_type, "password": requested_password}
+        elif mode == "type":
+            if not existing_type or not existing_password:
+                fail("Hysteria2 混淆尚未启用")
+            if not requested_type:
+                fail("混淆类型不能为空")
+            inbound["obfs"] = {**existing, "type": requested_type}
+        elif mode == "rotate":
+            if not existing_type or not existing_password:
+                fail("Hysteria2 混淆尚未启用")
+            if not requested_password:
+                fail("新的混淆密码不能为空")
+            inbound["obfs"] = {**existing, "password": requested_password}
+        elif mode == "disable":
+            inbound.pop("obfs", None)
+        else:
+            fail(f"未知 Hysteria2 混淆操作：{mode}")
+        write_config(config)
+    elif action == "has-inbound":
+        found = find_inbound(load_config(), args[0]) is not None
+        print("yes" if found else "no")
+    elif action == "port-in-use":
+        config = load_config()
+        tag, port_raw, network = args[:3]
+        port = int(port_raw)
+        network = network.lower()
+        inbounds = config.get("inbounds", [])
+        found = False
+        if isinstance(inbounds, list):
+            for inbound in inbounds:
+                if not isinstance(inbound, dict) or inbound.get("tag") == tag:
+                    continue
+                try:
+                    occupied_port = int(inbound.get("listen_port", 0))
+                except (TypeError, ValueError):
+                    continue
+                if occupied_port == port and inbound_network(inbound) == network:
+                    found = True
+                    break
+        print("yes" if found else "no")
+    elif action == "domain-in-use":
+        config = load_config()
+        inbounds = config.get("inbounds", [])
+        found = False
+        if isinstance(inbounds, list):
+            for inbound in inbounds:
+                if not isinstance(inbound, dict):
+                    continue
+                tls = inbound.get("tls", {})
+                if isinstance(tls, dict) and tls.get("server_name") == args[0]:
+                    found = True
+                    break
+        print("yes" if found else "no")
+    elif action == "upsert-cert-fields":
+        tag, base_domain, data_directory, email, token = read_fields()[:5]
+        config = load_config()
+        provider = {
+            "type": "acme", "tag": tag, "domain": [f"*.{base_domain}"],
+            "data_directory": data_directory, "email": email,
+            "provider": "letsencrypt",
+            "dns01_challenge": {"provider": "cloudflare", "api_token": token},
         }
-    )
-else:
-    fail(f"未知节点修改类型：{kind}")
+        providers = providers_of(config)
+        for index, existing in enumerate(providers):
+            if isinstance(existing, dict) and existing.get("tag") == tag:
+                providers[index] = provider
+                break
+        else:
+            providers.append(provider)
+        config["certificate_providers"] = providers
+        write_config(config)
+    elif action == "delete-cert":
+        config = load_config()
+        tag = args[0]
+        references = cert_references(config, tag)
+        if references:
+            fail(f"证书组仍被节点引用：{', '.join(references)}")
+        providers = providers_of(config)
+        remaining = [
+            provider for provider in providers
+            if not (isinstance(provider, dict) and provider.get("tag") == tag)
+        ]
+        if len(remaining) == len(providers):
+            fail(f"未找到证书组：{tag}")
+        config["certificate_providers"] = remaining
+        write_config(config)
+    elif action == "delete-inbound":
+        config = load_config()
+        tag = args[0]
+        inbounds = inbounds_of(config)
+        remaining = [
+            inbound for inbound in inbounds
+            if not (isinstance(inbound, dict) and inbound.get("tag") == tag)
+        ]
+        if len(remaining) == len(inbounds):
+            fail(f"未找到节点：{tag}")
+        config["inbounds"] = remaining
+        write_config(config)
+    elif action == "apply-anytls":
+        port, password, domain, cert_tag = read_fields()[:4]
+        merge_inbound_config({
+            "type": "anytls", "tag": "anytls", "listen": "::",
+            "listen_port": int(port),
+            "users": [{"name": "default", "password": password}],
+            "tls": {
+                "enabled": True, "server_name": domain,
+                "certificate_provider": cert_tag,
+            },
+        })
+    elif action == "apply-vless-ws-tls":
+        domain, cert_tag, uuid, path = read_fields()[:4]
+        merge_inbound_config({
+            "type": "vless", "tag": "vless-ws-tls", "listen": "::",
+            "listen_port": 2053,
+            "users": [{"name": "default", "uuid": uuid}],
+            "tls": {
+                "enabled": True, "server_name": domain,
+                "certificate_provider": cert_tag, "alpn": ["http/1.1"],
+            },
+            "transport": {"type": "ws", "path": path},
+        })
+    elif action == "apply-vless-reality":
+        tag, port, uuid, sni, target_port, private_key, short_id = (
+            read_fields()[:7]
+        )
+        merge_inbound_config({
+            "type": "vless", "tag": tag, "listen": "::",
+            "listen_port": int(port),
+            "users": [{
+                "name": "default", "uuid": uuid,
+                "flow": "xtls-rprx-vision",
+            }],
+            "tls": {
+                "enabled": True, "server_name": sni,
+                "reality": {
+                    "enabled": True,
+                    "handshake": {
+                        "server": sni, "server_port": int(target_port),
+                    },
+                    "private_key": private_key, "short_id": [short_id],
+                },
+            },
+        })
+    elif action == "apply-hysteria2":
+        port, password, domain, cert_tag, obfs_type, obfs_secret = (
+            read_fields()[:6]
+        )
+        inbound = {
+            "type": "hysteria2", "tag": "hysteria2", "listen": "::",
+            "listen_port": int(port),
+            "users": [{"name": "default", "password": password}],
+            "tls": {
+                "enabled": True, "server_name": domain,
+                "certificate_provider": cert_tag, "alpn": ["h3"],
+            },
+            "masquerade": "https://www.python.org/",
+        }
+        if obfs_type:
+            inbound["obfs"] = {"type": obfs_type, "password": obfs_secret}
+        merge_inbound_config(inbound)
+    else:
+        fail(f"未知配置操作：{action}")
 
-patch["uri"] = urlunsplit(
-    (parts.scheme, netloc, parts.path, urlencode(params), parts.fragment)
-)
-patch["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-try:
-    with patch_path.open("w", encoding="utf-8") as output:
-        json.dump(patch, output, ensure_ascii=False, indent=2)
-        output.write("\n")
-    os.chmod(patch_path, 0o600)
-except Exception as exc:
-    fail(f"生成节点状态更新失败：{exc}")
-PY
-}
+def handle_state(action, args):
+    if action == "upsert-fields":
+        (
+            tag, node_type, domain, port, network, certificate_group,
+            base_domain, record_id, proxied, origin_rule_ok, origin_rule_id,
+            origin_rule_port, preferred_domain, uri, cleanup_pending,
+        ) = read_fields()[:15]
+        patch = {
+            "type": node_type, "domain": domain, "port": int(port or 0),
+            "network": network, "certificate_group": certificate_group,
+            "base_domain": base_domain, "record_id": record_id,
+            "proxied": proxied == "yes",
+            "origin_rule_ok": origin_rule_ok == "1",
+            "origin_rule_id": origin_rule_id,
+            "origin_rule_port": int(origin_rule_port or 0),
+            "preferred_domain": preferred_domain, "uri": uri,
+            "cleanup_pending": cleanup_pending == "yes",
+            "updated_at": utc_now(),
+        }
+        state = load_state()
+        existing = state["nodes"].get(tag, {})
+        if not isinstance(existing, dict):
+            existing = {}
+        existing.update(patch)
+        state["nodes"][tag] = existing
+        write_state(state)
+    elif action == "has-domain":
+        tag = args[0]
+        state = load_state()
+        node = state["nodes"].get(tag)
+        if not isinstance(node, dict) or "domain" not in node:
+            raise ToolError("", 1)
+    elif action == "edit-info":
+        tag = args[0]
+        node = load_state()["nodes"].get(tag, {})
+        emit(
+            "yes" if isinstance(node, dict) and node.get("uri") else "no",
+            field_text(node, "port_hopping_enabled"),
+            field_text(node, "port_hopping_range"),
+        )
+    elif action == "get-uri":
+        tag = args[0]
+        node = load_state()["nodes"].get(tag, {})
+        uri = node.get("uri", "") if isinstance(node, dict) else ""
+        if not uri:
+            fail(f"节点 {tag} 没有保存分享 URI")
+        print(uri)
+    elif action == "has-uri":
+        tag = args[0]
+        node = load_state()["nodes"].get(tag, {})
+        print(
+            "yes" if isinstance(node, dict) and node.get("uri") else "no"
+        )
+    elif action == "delete":
+        tag = args[0]
+        state = load_state()
+        if tag not in state["nodes"]:
+            fail(f"节点状态不存在：{tag}")
+        del state["nodes"][tag]
+        write_state(state)
+    else:
+        fail(f"未知节点状态操作：{action}")
 
-cloudflare_tool() {
-    local action="$1"
-    local token="$2"
-    local token_file
-    local status
-    shift 2
 
-    token_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.cloudflare.XXXXXX") || return 1
-    if ! chmod 600 "$token_file" || ! printf '%s' "$token" >"$token_file"; then
-        rm -f -- "$token_file"
-        return 1
-    fi
+def handle_node(action, args):
+    if action == "pending-list":
+        try:
+            inbounds = inbounds_of(load_config())
+        except ToolError:
+            inbounds = []
+        active_tags = {
+            str(inbound.get("tag", ""))
+            for inbound in inbounds
+            if isinstance(inbound, dict)
+        }
+        try:
+            nodes = load_state()["nodes"]
+        except ToolError:
+            return
+        for tag, node in nodes.items():
+            if (
+                not isinstance(node, dict)
+                or node.get("cleanup_pending") is not True
+            ):
+                continue
+            emit(
+                tag, str(node.get("type", "")), str(node.get("domain", "")),
+                str(node.get("certificate_group", "")),
+                str(node.get("base_domain", "")),
+                str(node.get("record_id", "")),
+                "true" if node.get("proxied") is True else "false",
+                "yes" if tag in active_tags else "no",
+            )
+    elif action == "list-details":
+        config = load_config()
+        inbounds = config.get("inbounds", [])
+        if not isinstance(inbounds, list):
+            return
+        valid_inbounds = [
+            inbound for inbound in inbounds if isinstance(inbound, dict)
+        ]
+        if not valid_inbounds:
+            return
+        try:
+            nodes = load_state()["nodes"]
+        except ToolError:
+            nodes = {}
+        pending_count = sum(
+            isinstance(node, dict) and node.get("cleanup_pending") is True
+            for node in nodes.values()
+        )
+        emit("PENDING", pending_count)
+        for inbound in valid_inbounds:
+            tag = str(inbound.get("tag", ""))
+            node_type = str(inbound.get("type", ""))
+            node = nodes.get(tag, {})
+            preferred = field_text(node, "preferred_domain")
+            has_uri = "yes" if isinstance(node, dict) and node.get("uri") else "no"
+            handshake = field_text(node, "reality_handshake_domain")
+            obfs_enabled = obfs_type = ""
+            if node_type == "hysteria2":
+                obfs = hysteria_obfs(inbound)
+                if obfs:
+                    obfs_enabled = "yes"
+                    obfs_type = str(obfs.get("type"))
+                else:
+                    obfs_enabled = "no"
+            emit(
+                "NODE", tag, node_type,
+                str(inbound.get("listen_port", "")),
+                inbound_network(inbound), inbound_server_name(inbound),
+                inbound_provider(inbound), preferred, has_uri, handshake,
+                obfs_enabled, obfs_type,
+                field_text(node, "port_hopping_enabled"),
+                field_text(node, "port_hopping_range"),
+            )
+    elif action == "delete-info":
+        tag = args[0]
+        config = load_config()
+        inbound = find_inbound(config, tag)
+        if inbound is None:
+            return
+        try:
+            node = load_state()["nodes"].get(tag, {})
+        except ToolError:
+            node = {}
+        node = node if isinstance(node, dict) else {}
+        provider = str(inbound_provider(inbound))
+        base_domain = field_text(node, "base_domain")
+        if not base_domain and provider:
+            certificate = find_provider(config, provider)
+            if certificate:
+                base_domain = provider_base(certificate)
+        proxied = field_text(node, "proxied")
+        if not proxied:
+            proxied = "true" if tag == "vless-ws-tls" else "false"
+        origin_rule_ok = (
+            "1" if field_text(node, "origin_rule_ok") in {"true", "1"} else "0"
+        )
+        emit(
+            tag, str(inbound.get("type", "")),
+            str(inbound.get("listen_port", "")), inbound_network(inbound),
+            inbound_server_name(inbound), provider, base_domain,
+            field_text(node, "record_id"), proxied, origin_rule_ok,
+            field_text(node, "origin_rule_id"),
+            field_text(node, "origin_rule_port") or "0",
+            field_text(node, "preferred_domain"), field_text(node, "uri"),
+        )
+    elif action == "tls-context":
+        tag = args[0]
+        try:
+            config = load_config()
+            inbound = find_inbound(config, tag)
+        except ToolError:
+            inbound = None
+        existing_domain = inbound_server_name(inbound) if inbound else ""
+        try:
+            node = load_state()["nodes"].get(tag, {})
+        except ToolError:
+            node = {}
+        emit(existing_domain, field_text(node, "cleanup_pending"))
+    elif action == "modifiable-list":
+        config = load_config()
+        try:
+            nodes = load_state()["nodes"]
+        except ToolError:
+            nodes = {}
+        inbounds = config.get("inbounds", [])
+        if not isinstance(inbounds, list):
+            return
+        for inbound in inbounds:
+            if not isinstance(inbound, dict):
+                continue
+            inbound_type = str(inbound.get("type", "")).lower()
+            kind = ""
+            detail = ""
+            if inbound_type == "hysteria2":
+                kind = "hysteria2"
+                obfs = inbound.get("obfs")
+                detail = (
+                    str(obfs.get("type"))
+                    if isinstance(obfs, dict) and obfs.get("type")
+                    else "关闭"
+                )
+            elif inbound_type == "vless":
+                tls = inbound.get("tls")
+                reality = tls.get("reality") if isinstance(tls, dict) else None
+                if isinstance(reality, dict) and reality.get("enabled") is True:
+                    kind = "reality"
+                    handshake = reality.get("handshake")
+                    if isinstance(handshake, dict):
+                        detail = str(handshake.get("server", ""))
+            if not kind:
+                continue
+            tag = str(inbound.get("tag", ""))
+            node = nodes.get(tag, {})
+            emit(
+                tag, inbound_type,
+                str(inbound.get("listen_port", "")),
+                inbound_network(inbound), kind, detail,
+                field_text(node, "port_hopping_enabled"),
+                field_text(node, "port_hopping_range"),
+            )
+    elif action == "hysteria-history":
+        tag = args[0]
+        try:
+            node = load_state()["nodes"].get(tag, {})
+        except ToolError:
+            node = {}
+        node = node if isinstance(node, dict) else {}
+        try:
+            inbound = find_inbound(load_config(), tag)
+        except ToolError:
+            inbound = None
+        existed = ("domain" in node) or inbound is not None
+        previous_hop_enabled = field_text(node, "port_hopping_enabled")
+        previous_hop_port = field_text(node, "port")
+        if not previous_hop_port and inbound is not None:
+            previous_hop_port = str(inbound.get("listen_port", ""))
+        emit(
+            "1" if existed else "0", previous_hop_enabled, previous_hop_port
+        )
+    elif action == "update-meta":
+        tag, kind, hop_enabled_arg, hop_range_arg = args[:4]
+        state = load_json(STATE_PATH, "节点状态")
+        nodes = state.get("nodes", {})
+        node = nodes.get(tag) if isinstance(nodes, dict) else None
+        if not isinstance(node, dict):
+            fail(f"节点状态不存在：{tag}")
+        uri = str(node.get("uri", ""))
+        if not uri:
+            fail(f"节点 {tag} 没有保存分享 URI")
+        config = load_json(CONFIG_PATH, "配置")
+        inbound = inbound_by_tag(config, tag)
+        parts = urlsplit(uri)
+        params = parse_qsl(parts.query, keep_blank_values=True)
+        netloc = parts.netloc
+        patch = {}
+        hop_enabled_arg = hop_enabled_arg.lower()
+        if kind == "reality":
+            if parts.scheme != "vless":
+                fail(f"节点 {tag} 保存的 URI 不是 VLESS URI")
+            tls = inbound.get("tls")
+            reality = tls.get("reality") if isinstance(tls, dict) else None
+            handshake = (
+                reality.get("handshake")
+                if isinstance(reality, dict)
+                else None
+            )
+            if not isinstance(handshake, dict):
+                fail("配置中没有 Reality 握手信息")
+            domain = str(handshake.get("server", ""))
+            if not domain:
+                fail("Reality 握手域名为空")
+            params = replace_query_value(params, "sni", domain)
+            patch["reality_handshake_domain"] = domain
+        elif kind == "hysteria2":
+            if parts.scheme != "hysteria2":
+                fail(f"节点 {tag} 保存的 URI 不是 Hysteria2 URI")
+            obfs = hysteria_obfs(inbound)
+            hop_enabled = node.get("port_hopping_enabled") is True
+            hop_range = str(node.get("port_hopping_range", ""))
+            if hop_enabled_arg in {"yes", "true", "1"}:
+                hop_enabled = True
+            elif hop_enabled_arg in {"no", "false", "0"}:
+                hop_enabled = False
+            if hop_enabled_arg in {"yes", "true", "1", "no", "false", "0"}:
+                hop_range = hop_range_arg if hop_enabled else ""
+            if hop_enabled and not hop_range:
+                fail("端口跳跃范围为空")
+            base_port = str(node.get("port", ""))
+            if not hop_enabled and not base_port:
+                fail(f"节点 {tag} 没有保存监听端口")
+            netloc = replace_netloc_port(parts.netloc, hop_range if hop_enabled else base_port)
+            if obfs:
+                obfs_type = str(obfs.get("type"))
+                obfs_password = str(obfs.get("password"))
+                params = replace_query_value(params, "obfs", obfs_type)
+                params = replace_query_value(params, "obfs-password", obfs_password)
+                patch.update(
+                    obfs_enabled=True, obfs_type=obfs_type,
+                    obfs_password=obfs_password,
+                )
+            else:
+                params = [
+                    (key, value) for key, value in params
+                    if key not in {"obfs", "obfs-password"}
+                ]
+                patch.update(
+                    obfs_enabled=False, obfs_type="", obfs_password=""
+                )
+            patch.update(
+                port_hopping_enabled=hop_enabled, port_hopping_range=hop_range
+            )
+        else:
+            fail(f"未知节点修改类型：{kind}")
+        patch["uri"] = urlunsplit(
+            (parts.scheme, netloc, parts.path, urlencode(params), parts.fragment)
+        )
+        patch["updated_at"] = utc_now()
+        node.update(patch)
+        state["nodes"][tag] = node
+        write_state(state)
+        print(patch["uri"])
+    else:
+        fail(f"未知节点操作：{action}")
 
-    python3 - "$action" "$token_file" "$@" <<'PY'
-import json
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from pathlib import Path
 
-API = "https://api.cloudflare.com/client/v4"
-action = sys.argv[1]
-token = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
-args = sys.argv[3:]
-headers = {
-    "Authorization": f"Bearer {token}",
-    "Content-Type": "application/json",
-    "User-Agent": "sb.sh/1.0",
-}
-
-
-def fail(message):
-    print(message, file=sys.stderr)
-    sys.exit(1)
-
-
-def api_request(method, path, body=None):
+def api_request(token, method, path, body=None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     request = urllib.request.Request(
-        API + path, data=data, headers=headers, method=method
+        API + path,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "sb.sh/1.0",
+        },
+        method=method,
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -1976,12 +2128,10 @@ def api_request(method, path, body=None):
         raw = exc.read()
     except Exception as exc:
         fail(f"Cloudflare API 请求失败：{exc}")
-
     try:
         payload = json.loads(raw.decode("utf-8"))
     except Exception:
         fail("Cloudflare API 返回了无法解析的响应")
-
     if not payload.get("success"):
         messages = [
             str(item.get("message", "未知错误"))
@@ -1992,9 +2142,9 @@ def api_request(method, path, body=None):
     return payload.get("result")
 
 
-def get_zone(base_domain):
+def get_zone(token, base_domain):
     query = urllib.parse.urlencode({"name": base_domain})
-    zones = api_request("GET", f"/zones?{query}")
+    zones = api_request(token, "GET", f"/zones?{query}")
     if not isinstance(zones, list) or not zones:
         fail(f"Cloudflare 中未找到 Zone：{base_domain}")
     zone = zones[0]
@@ -2003,16 +2153,14 @@ def get_zone(base_domain):
     return zone
 
 
-def get_records(zone_id, fqdn):
+def get_records(token, zone_id, fqdn):
     query = urllib.parse.urlencode({"name": fqdn})
-    records = api_request("GET", f"/zones/{zone_id}/dns_records?{query}")
+    records = api_request(token, "GET", f"/zones/{zone_id}/dns_records?{query}")
     return records if isinstance(records, list) else []
 
 
 def dns_has_a(fqdn, expected_ip=None, exclude_ip=None):
-    query = urllib.parse.urlencode(
-        {"name": fqdn, "type": "A", "sb": str(time.time_ns())}
-    )
+    query = urllib.parse.urlencode({"name": fqdn, "type": "A", "sb": str(time.time_ns())})
     endpoints = [
         f"https://cloudflare-dns.com/dns-query?{query}",
         f"https://dns.google/resolve?{query}",
@@ -2032,10 +2180,8 @@ def dns_has_a(fqdn, expected_ip=None, exclude_ip=None):
                 payload = json.loads(response.read().decode("utf-8"))
         except Exception:
             continue
-
         answer_ips = [
-            answer.get("data")
-            for answer in payload.get("Answer", [])
+            answer.get("data") for answer in payload.get("Answer", [])
             if answer.get("type") == 1
         ]
         if expected_ip is not None and expected_ip in answer_ips:
@@ -2045,127 +2191,11 @@ def dns_has_a(fqdn, expected_ip=None, exclude_ip=None):
     return False
 
 
-if action == "check-zone":
-    base_domain = args[0]
-    zone = get_zone(base_domain)
-    api_request("GET", f"/zones/{zone['id']}/dns_records?per_page=1")
-    print(f"ZONE_OK\t{zone.get('name')}\t{zone.get('id')}")
-elif action == "record-exists":
-    base_domain, fqdn = args[:2]
-    zone = get_zone(base_domain)
-    records = get_records(zone["id"], fqdn)
-    print("yes" if records else "no")
-elif action == "ensure-record":
-    base_domain, fqdn, expected_ip = args[:3]
-    timeout_seconds = int(args[3])
-    initial_delay = int(args[4])
-    poll_interval = int(args[5])
-    proxied = len(args) > 6 and args[6].lower() in {"true", "yes", "1"}
-
-    if not fqdn.endswith("." + base_domain):
-        fail(f"域名 {fqdn} 不属于 {base_domain}")
-    label = fqdn[: -(len(base_domain) + 1)]
-    if not label or "." in label:
-        fail("随机节点域名必须是单级子域名")
-
-    zone = get_zone(base_domain)
-    records = get_records(zone["id"], fqdn)
-    desired = {
-        "type": "A",
-        "name": fqdn,
-        "content": expected_ip,
-        "ttl": 1,
-        "proxied": proxied,
-        "comment": "managed by sb.sh",
-    }
-
-    if len(records) > 1:
-        fail(f"{fqdn} 已存在多条 DNS 记录，请先在 Cloudflare 中清理")
-
-    if records:
-        record = records[0]
-        if record.get("type") != "A":
-            fail(f"{fqdn} 已存在非 A 记录，请先手动处理")
-        if (
-            record.get("content") == expected_ip
-            and record.get("proxied") == proxied
-            and record.get("ttl") == 1
-        ):
-            record_id = record["id"]
-            record_state = "unchanged"
-        else:
-            result = api_request(
-                "PUT",
-                f"/zones/{zone['id']}/dns_records/{record['id']}",
-                desired,
-            )
-            record_id = result["id"]
-            record_state = "updated"
-    else:
-        result = api_request("POST", f"/zones/{zone['id']}/dns_records", desired)
-        record_id = result["id"]
-        record_state = "created"
-
-    print(
-        f"DNS 记录状态：{record_state}；A {fqdn} -> {expected_ip}；"
-        f"TTL Auto；Cloudflare Proxy {'已开启' if proxied else '已关闭'}",
-        file=sys.stderr,
-    )
-    print(
-        f"等待 Cloudflare DNS 生效，首次查询前等待 {initial_delay} 秒，"
-        f"最长 {timeout_seconds} 秒...",
-        file=sys.stderr,
-    )
-    started = time.monotonic()
-    time.sleep(initial_delay)
-    last_notice = -15
-
-    while True:
-        if dns_has_a(
-            fqdn,
-            expected_ip=None if proxied else expected_ip,
-            exclude_ip=expected_ip if proxied else None,
-        ):
-            elapsed = int(time.monotonic() - started)
-            print("解析已生效。", file=sys.stderr)
-            print(f"DNS_OK\t{fqdn}\t{expected_ip}\t{record_id}\t{record_state}\t{elapsed}")
-            break
-
-        elapsed = int(time.monotonic() - started)
-        if elapsed >= timeout_seconds:
-            print(
-                f"A 记录已写入 Cloudflare，但 {fqdn} 在 {timeout_seconds} 秒内"
-                + (
-                    "仍未通过 DoH 查询到 Cloudflare 边缘 A 记录；将保留记录并继续。"
-                    if proxied
-                    else f"仍未通过 DoH 查询到目标 IPv4 {expected_ip}；将保留记录并继续。"
-                ),
-                file=sys.stderr,
-            )
-            print(
-                f"DNS_PENDING\t{fqdn}\t{expected_ip}\t{record_id}\t"
-                f"{record_state}\t{elapsed}"
-            )
-            break
-        if elapsed - last_notice >= 15:
-            print(f"DNS 尚未生效，已等待 {elapsed} 秒...", file=sys.stderr)
-            last_notice = elapsed
-        time.sleep(min(poll_interval, max(0, timeout_seconds - elapsed)))
-elif action == "check-origin-rules":
-    base_domain = args[0]
-    zone = get_zone(base_domain)
+def ensure_origin_rule(token, zone, fqdn, origin_port):
     query = urllib.parse.urlencode({"phase": "http_request_origin"})
-    api_request("GET", f"/zones/{zone['id']}/rulesets?{query}")
-    print(f"ORIGIN_RULES_OK\t{zone.get('name')}")
-elif action == "ensure-origin-rule":
-    base_domain, fqdn, origin_port = args[:3]
-    origin_port = int(origin_port)
-    zone = get_zone(base_domain)
-    query = urllib.parse.urlencode({"phase": "http_request_origin"})
-    rulesets = api_request("GET", f"/zones/{zone['id']}/rulesets?{query}")
+    rulesets = api_request(token, "GET", f"/zones/{zone['id']}/rulesets?{query}")
     if not isinstance(rulesets, list):
         rulesets = []
-
     rule_ref = "sb_vless_ws_tls"
     rule = {
         "ref": rule_ref,
@@ -2175,19 +2205,13 @@ elif action == "ensure-origin-rule":
         "action_parameters": {"origin": {"port": origin_port}},
         "enabled": True,
     }
-
-    phase_ruleset = next(
-        (
-            ruleset
-            for ruleset in rulesets
-            if isinstance(ruleset, dict)
-            and ruleset.get("phase") == "http_request_origin"
-        ),
-        None,
-    )
-
+    phase_ruleset = next((
+        ruleset for ruleset in rulesets
+        if isinstance(ruleset, dict) and ruleset.get("phase") == "http_request_origin"
+    ), None)
     if phase_ruleset is None:
         result = api_request(
+            token,
             "POST",
             f"/zones/{zone['id']}/rulesets",
             {
@@ -2200,7 +2224,7 @@ elif action == "ensure-origin-rule":
         )
     else:
         ruleset_id = phase_ruleset["id"]
-        detail = api_request("GET", f"/zones/{zone['id']}/rulesets/{ruleset_id}")
+        detail = api_request(token, "GET", f"/zones/{zone['id']}/rulesets/{ruleset_id}")
         rules = detail.get("rules", []) if isinstance(detail, dict) else []
         if not isinstance(rules, list):
             fail("Cloudflare Origin Rules 返回了无效规则列表")
@@ -2211,23 +2235,125 @@ elif action == "ensure-origin-rule":
         else:
             rules.append(rule)
         result = api_request(
-            "PUT",
-            f"/zones/{zone['id']}/rulesets/{ruleset_id}",
-            {"rules": rules},
+            token, "PUT", f"/zones/{zone['id']}/rulesets/{ruleset_id}", {"rules": rules}
         )
-
     rule_id = ""
     if isinstance(result, dict):
         for result_rule in result.get("rules", []):
             if isinstance(result_rule, dict) and result_rule.get("ref") == rule_ref:
                 rule_id = result_rule.get("id", "")
                 break
-    print(f"ORIGIN_RULE_OK\t{fqdn}\t{origin_port}\t{rule_id}")
-elif action == "delete-record":
-    base_domain, fqdn = args[:2]
-    requested_id = args[2] if len(args) > 2 else ""
-    zone = get_zone(base_domain)
-    records = get_records(zone["id"], fqdn)
+    return rule_id
+
+
+def ensure_record(token, zone, base_domain, fqdn, expected_ip,
+                  timeout_seconds, initial_delay, poll_interval, proxied):
+    if not fqdn.endswith("." + base_domain):
+        fail(f"域名 {fqdn} 不属于 {base_domain}")
+    label = fqdn[: -(len(base_domain) + 1)]
+    if not label or "." in label:
+        fail("随机节点域名必须是单级子域名")
+    records = get_records(token, zone["id"], fqdn)
+    desired = {
+        "type": "A",
+        "name": fqdn,
+        "content": expected_ip,
+        "ttl": 1,
+        "proxied": proxied,
+        "comment": "managed by sb.sh",
+    }
+    if len(records) > 1:
+        fail(f"{fqdn} 已存在多条 DNS 记录，请先在 Cloudflare 中清理")
+    if records:
+        record = records[0]
+        if record.get("type") != "A":
+            fail(f"{fqdn} 已存在非 A 记录，请先手动处理")
+        if (record.get("content") == expected_ip
+                and record.get("proxied") == proxied
+                and record.get("ttl") == 1):
+            record_id = record["id"]
+            record_state = "unchanged"
+        else:
+            result = api_request(token, "PUT", f"/zones/{zone['id']}/dns_records/{record['id']}", desired)
+            record_id = result["id"]
+            record_state = "updated"
+    else:
+        result = api_request(token, "POST", f"/zones/{zone['id']}/dns_records", desired)
+        record_id = result["id"]
+        record_state = "created"
+    print(
+        f"DNS 记录状态：{record_state}；A {fqdn} -> {expected_ip}；"
+        f"TTL Auto；Cloudflare Proxy {'已开启' if proxied else '已关闭'}",
+        file=sys.stderr,
+    )
+    print(
+        f"等待 Cloudflare DNS 生效，首次查询前等待 {initial_delay} 秒，最长 {timeout_seconds} 秒...",
+        file=sys.stderr,
+    )
+    started = time.monotonic()
+    time.sleep(initial_delay)
+    last_notice = -15
+    while True:
+        if dns_has_a(
+            fqdn,
+            expected_ip=None if proxied else expected_ip,
+            exclude_ip=expected_ip if proxied else None,
+        ):
+            elapsed = int(time.monotonic() - started)
+            print("解析已生效。", file=sys.stderr)
+            return SEP.join(("DNS_OK", fqdn, expected_ip, record_id, record_state, str(elapsed)))
+        elapsed = int(time.monotonic() - started)
+        if elapsed >= timeout_seconds:
+            print(
+                f"A 记录已写入 Cloudflare，但 {fqdn} 在 "
+                f"{timeout_seconds} 秒内"
+                + (
+                    "仍未通过 DoH 查询到 Cloudflare 边缘 A 记录；"
+                    "将保留记录并继续。"
+                    if proxied
+                    else f"仍未通过 DoH 查询到目标 IPv4 {expected_ip}；"
+                    "将保留记录并继续。"
+                ),
+                file=sys.stderr,
+            )
+            return SEP.join(("DNS_PENDING", fqdn, expected_ip, record_id, record_state, str(elapsed)))
+        if elapsed - last_notice >= 15:
+            print(f"DNS 尚未生效，已等待 {elapsed} 秒...", file=sys.stderr)
+            last_notice = elapsed
+        time.sleep(min(poll_interval, max(0, timeout_seconds - elapsed)))
+
+
+def delete_origin_rule(token, zone, fqdn):
+    query = urllib.parse.urlencode({"phase": "http_request_origin"})
+    rulesets = api_request(token, "GET", f"/zones/{zone['id']}/rulesets?{query}")
+    if not isinstance(rulesets, list):
+        rulesets = []
+    phase_ruleset = next((
+        ruleset for ruleset in rulesets
+        if isinstance(ruleset, dict) and ruleset.get("phase") == "http_request_origin"
+    ), None)
+    if phase_ruleset is None:
+        return
+    ruleset_id = phase_ruleset["id"]
+    detail = api_request(token, "GET", f"/zones/{zone['id']}/rulesets/{ruleset_id}")
+    rules = detail.get("rules", []) if isinstance(detail, dict) else []
+    expression = f'(http.host eq "{fqdn}")'
+    remaining = [
+        rule for rule in rules
+        if not (
+            isinstance(rule, dict)
+            and (
+                rule.get("ref") == "sb_vless_ws_tls"
+                or rule.get("expression") == expression
+            )
+        )
+    ]
+    if len(remaining) != len(rules):
+        api_request(token, "PUT", f"/zones/{zone['id']}/rulesets/{ruleset_id}", {"rules": remaining})
+
+
+def delete_record(token, zone, fqdn, requested_id):
+    records = get_records(token, zone["id"], fqdn)
     matching = [
         record
         for record in records
@@ -2235,64 +2361,140 @@ elif action == "delete-record":
         and record.get("type") == "A"
         and (not requested_id or record.get("id") == requested_id)
     ]
-    if not matching:
-        print(f"DNS_RECORD_ABSENT\t{fqdn}")
-    else:
-        for record in matching:
-            api_request(
-                "DELETE",
-                f"/zones/{zone['id']}/dns_records/{record['id']}",
-            )
-        print(f"DNS_RECORD_DELETED\t{fqdn}")
-elif action == "delete-origin-rule":
-    base_domain, fqdn = args[:2]
-    zone = get_zone(base_domain)
-    query = urllib.parse.urlencode({"phase": "http_request_origin"})
-    rulesets = api_request("GET", f"/zones/{zone['id']}/rulesets?{query}")
-    if not isinstance(rulesets, list):
-        rulesets = []
-    phase_ruleset = next(
-        (
-            ruleset
-            for ruleset in rulesets
-            if isinstance(ruleset, dict)
-            and ruleset.get("phase") == "http_request_origin"
-        ),
-        None,
-    )
-    if phase_ruleset is None:
-        print(f"ORIGIN_RULE_ABSENT\t{fqdn}")
-    else:
-        ruleset_id = phase_ruleset["id"]
-        detail = api_request("GET", f"/zones/{zone['id']}/rulesets/{ruleset_id}")
-        rules = detail.get("rules", []) if isinstance(detail, dict) else []
-        expression = f'(http.host eq "{fqdn}")'
-        remaining = [
-            rule
-            for rule in rules
-            if not (
-                isinstance(rule, dict)
-                and (
-                    rule.get("ref") == "sb_vless_ws_tls"
-                    or rule.get("expression") == expression
-                )
-            )
-        ]
-        if len(remaining) == len(rules):
-            print(f"ORIGIN_RULE_ABSENT\t{fqdn}")
+    for record in matching:
+        api_request(token, "DELETE", f"/zones/{zone['id']}/dns_records/{record['id']}")
+
+
+def handle_cloudflare(action):
+    fields = read_fields()
+    token = fields[0].strip()
+    args = fields[1:]
+    if action == "check-zone":
+        base_domain = args[0]
+        zone = get_zone(token, base_domain)
+        api_request(token, "GET", f"/zones/{zone['id']}/dns_records?per_page=1")
+        emit("ZONE_OK", str(zone.get("name")), str(zone.get("id")))
+    elif action == "record-exists":
+        base_domain, fqdn = args[:2]
+        zone = get_zone(token, base_domain)
+        print("yes" if get_records(token, zone["id"], fqdn) else "no")
+    elif action == "ensure-node-dns":
+        (base_domain, fqdn, expected_ip, origin_port_raw, timeout_raw,
+         initial_delay_raw, poll_interval_raw, proxied_raw) = args[:8]
+        timeout_seconds = int(timeout_raw)
+        initial_delay = int(initial_delay_raw)
+        poll_interval = int(poll_interval_raw)
+        proxied = proxied_raw.lower() in {"true", "yes", "1"}
+        zone = get_zone(token, base_domain)
+        if origin_port_raw:
+            try:
+                rule_id = ensure_origin_rule(token, zone, fqdn, int(origin_port_raw))
+                emit("ORIGIN_OK", fqdn, origin_port_raw, rule_id)
+            except Exception as exc:
+                message = exc.message if isinstance(exc, ToolError) else str(exc)
+                if message:
+                    print(message, file=sys.stderr)
+                emit("ORIGIN_FAIL", fqdn)
         else:
-            api_request(
-                "PUT",
-                f"/zones/{zone['id']}/rulesets/{ruleset_id}",
-                {"rules": remaining},
-            )
-            print(f"ORIGIN_RULE_DELETED\t{fqdn}")
-else:
-    fail(f"未知 Cloudflare 操作：{action}")
-PY
-    status=$?
-    rm -f -- "$token_file"
-    return "$status"
+            emit("ORIGIN_SKIP")
+        result = ensure_record(token, zone, base_domain, fqdn, expected_ip,
+                               timeout_seconds, initial_delay, poll_interval, proxied)
+        print(result)
+    elif action == "cleanup-node-dns":
+        base_domain, fqdn, record_id, proxied_raw = args[:4]
+        zone = get_zone(token, base_domain)
+        if proxied_raw.lower() in {"true", "yes", "1"}:
+            try:
+                delete_origin_rule(token, zone, fqdn)
+                emit("ORIGIN_OK", fqdn)
+            except Exception as exc:
+                message = exc.message if isinstance(exc, ToolError) else str(exc)
+                if message:
+                    print(message, file=sys.stderr)
+                emit("ORIGIN_FAIL", fqdn)
+        try:
+            delete_record(token, zone, fqdn, record_id)
+            emit("RECORD_OK", fqdn)
+        except Exception as exc:
+            message = exc.message if isinstance(exc, ToolError) else str(exc)
+            if message:
+                print(message, file=sys.stderr)
+            emit("RECORD_FAIL", fqdn)
+    else:
+        fail(f"未知 Cloudflare 操作：{action}")
+
+
+def main():
+    global CONFIG_PATH, STATE_PATH
+    sys.stdout.reconfigure(line_buffering=True, newline="\n")
+    sys.stderr.reconfigure(newline="\n")
+    if len(sys.argv) < 5:
+        fail("无效的 Python 辅助调用", 2)
+    CONFIG_PATH = Path(sys.argv[1])
+    STATE_PATH = Path(sys.argv[2])
+    group = sys.argv[3]
+    action = sys.argv[4]
+    args = sys.argv[5:]
+    try:
+        if group == "config":
+            handle_config(action, args)
+        elif group == "state":
+            handle_state(action, args)
+        elif group == "node":
+            handle_node(action, args)
+        elif group == "cloudflare":
+            handle_cloudflare(action)
+        else:
+            fail(f"未知辅助模块：{group}")
+    except ToolError as exc:
+        if exc.message:
+            print(exc.message, file=sys.stderr)
+        return exc.code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+SB_HELPER_PY
+        then
+            rm -f -- "$helper_file"
+            return 1
+        fi
+        if ! chmod 0600 "$helper_file"; then
+            rm -f -- "$helper_file"
+            return 1
+        fi
+    fi
+    SB_PY_HELPER="$helper_file"
+}
+
+run_helper_root() {
+    ensure_python_helper || return 1
+    run_as_root python3 "$SB_PY_HELPER" \
+        "$CONFIG_FILE" "$NODE_STATE_FILE" "$@"
+}
+
+config_tool() {
+    run_helper_root config "$@"
+}
+
+node_tool() {
+    run_helper_root node "$@"
+}
+
+node_state_tool() {
+    run_helper_root state "$@"
+}
+
+cloudflare_tool() {
+    local action="$1"
+    local token="$2"
+    shift 2
+
+    ensure_python_helper || return 1
+    printf '%s\0' "$token" "$@" |
+        python3 "$SB_PY_HELPER" \
+            "$CONFIG_FILE" "$NODE_STATE_FILE" cloudflare "$action"
 }
 
 start_and_verify_service() {
@@ -2714,7 +2916,7 @@ print_certificate_groups() {
     fi
 
     echo "---------- ACME 证书组 ----------"
-    while IFS=$'\t' read -r tag base email data_directory references; do
+    while IFS="$ROW_SEP" read -r tag base email data_directory references; do
         [[ -n "$tag" ]] || continue
         count=$((count + 1))
         echo "${count}. ${tag}"
@@ -2747,7 +2949,7 @@ choose_certificate_group() {
         return
     fi
 
-    while IFS=$'\t' read -r tag base email data_directory references; do
+    while IFS="$ROW_SEP" read -r tag base email data_directory references; do
         [[ -n "$tag" ]] || continue
         count=$((count + 1))
         tags+=("$tag")
@@ -2781,10 +2983,10 @@ add_certificate_group() {
     local existing_email=""
     local existing_token=""
     local tag
+    local found
     local existing_tag=""
     local existing_references=""
     local data_directory
-    local patch_file
     local restart_needed=0
     echo
     echo -e "${yellow}添加或更新泛域名证书组${none}"
@@ -2819,13 +3021,11 @@ add_certificate_group() {
     fi
     base_domain="${base_domain,,}"
 
-    existing_tag=$(config_tool cert-tag-by-base "$base_domain" 2>/dev/null || true)
-    if [[ -n "$existing_tag" ]]; then
+    IFS="$ROW_SEP" read -r found existing_tag existing_email existing_token \
+        existing_references \
+        <<<"$(config_tool cert-lookup "$base_domain" 2>/dev/null || true)"
+    if [[ "$found" == "1" && -n "$existing_tag" ]]; then
         tag="$existing_tag"
-        existing_email=$(config_tool cert-email "$tag" 2>/dev/null || true)
-        existing_token=$(config_tool cert-token "$tag" 2>/dev/null || true)
-        existing_references=$(config_tool list-certs 2>/dev/null |
-            awk -F '\t' -v tag="$tag" '$1 == tag { print $5; exit }')
         [[ -n "$existing_references" ]] && restart_needed=1
         token_hint="（留空保留现有 Token）"
         notice "检测到现有证书组 ${tag}，将更新该证书组。"
@@ -2874,59 +3074,25 @@ add_certificate_group() {
         return 1
     fi
 
-    patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.cert.XXXXXX") || return 1
-    cat >"$patch_file" <<EOF
-{
-  "type": "acme",
-  "tag": "${tag}",
-  "domain": [
-    "*.${base_domain}"
-  ],
-  "data_directory": "${data_directory}",
-  "email": "${email}",
-  "provider": "letsencrypt",
-  "dns01_challenge": {
-    "provider": "cloudflare",
-    "api_token": "${token}"
-  }
-}
-EOF
-
     if ! backup_config_once; then
-        rm -f -- "$patch_file"
         warn "备份配置失败。"
         return 1
     fi
-    if ! config_tool upsert-cert "$patch_file"; then
-        rm -f -- "$patch_file"
+    if ! config_tool upsert-cert-fields < \
+        <(printf '%s\0' "$tag" "$base_domain" "$data_directory" "$email" "$token"); then
         restore_config_backup "$CONFIG_BACKUP_FILE" || true
         return 1
     fi
-    rm -f -- "$patch_file"
 
-    if ! ensure_config_access; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        return 1
-    fi
-    if ! validate_config_with "$SING_BOX_BIN"; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        warn "证书组配置校验失败，已恢复原配置。"
+    if ! validate_config_change_or_restore "$CONFIG_BACKUP_FILE" \
+        "证书组配置校验失败，已恢复原配置。"; then
         return 1
     fi
 
     if [[ "$restart_needed" -eq 1 ]] && is_service_active; then
-        if ! run_as_root systemctl restart "$SERVICE_NAME"; then
-            restore_config_backup "$CONFIG_BACKUP_FILE" || true
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            warn "服务重启失败，已恢复原证书组配置。"
-            return 1
-        fi
-        sleep 1
-        if ! is_service_active; then
-            restore_config_backup "$CONFIG_BACKUP_FILE" || true
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            warn "服务未正常运行，已恢复原证书组配置。"
-            show_service_failure
+        if ! restart_service_with_config_rollback "$CONFIG_BACKUP_FILE" \
+            "服务重启失败，已恢复原证书组配置。" \
+            "服务未正常运行，已恢复原证书组配置。"; then
             return 1
         fi
     fi
@@ -2969,7 +3135,7 @@ delete_certificate_group() {
         return 1
     fi
 
-    while IFS=$'\t' read -r tag base email data_directory references; do
+    while IFS="$ROW_SEP" read -r tag base email data_directory references; do
         [[ -n "$tag" ]] || continue
         count=$((count + 1))
         tags+=("$tag")
@@ -2984,7 +3150,7 @@ delete_certificate_group() {
     fi
     index=$((choice - 1))
     selected_tag="${tags[$index]}"
-    while IFS=$'\t' read -r -a pending_fields; do
+    while IFS="$ROW_SEP" read -r -a pending_fields; do
         pending_tag="${pending_fields[0]:-}"
         pending_provider="${pending_fields[3]:-}"
         [[ -n "$pending_tag" ]] || continue
@@ -2993,7 +3159,7 @@ delete_certificate_group() {
             warn "请先在节点管理中完成 Cloudflare 资源清理。"
             return 1
         fi
-    done <<<"$(node_state_tool list-pending 2>/dev/null || true)"
+    done <<<"$(node_tool pending-list 2>/dev/null || true)"
 
     read -rp "确认删除证书组 ${selected_tag}? [y/N]: " answer || return 1
     if ! answer_is_yes "$answer"; then
@@ -3009,13 +3175,8 @@ delete_certificate_group() {
         restore_config_backup "$CONFIG_BACKUP_FILE" || true
         return 1
     fi
-    if ! ensure_config_access; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        return 1
-    fi
-    if ! validate_config_with "$SING_BOX_BIN"; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        warn "配置校验失败，已恢复原配置。"
+    if ! validate_config_change_or_restore "$CONFIG_BACKUP_FILE" \
+        "配置校验失败，已恢复原配置。"; then
         return 1
     fi
 
@@ -3055,9 +3216,9 @@ check_certificate_status() {
     local tag
     local base_domain
     local email
-    local data_directory
     local references
-    local result
+    local status
+    local not_after
     local found=0
 
     echo
@@ -3070,17 +3231,17 @@ check_certificate_status() {
     if ! ensure_python3; then
         return 1
     fi
-    rows=$(config_tool list-certs 2>/dev/null || true)
+    rows=$(config_tool cert-statuses 2>/dev/null || true)
     if [[ -z "$rows" ]]; then
         notice "尚未配置 ACME 证书组。"
         return 1
     fi
 
-    while IFS=$'\t' read -r tag base_domain email data_directory references; do
+    while IFS="$ROW_SEP" read -r tag base_domain email status not_after references; do
         [[ -n "$tag" ]] || continue
         found=1
-        if result=$(certificate_cache_check "$data_directory" "health.${base_domain}" "$base_domain"); then
-            ok "${tag}：已签发，到期时间 $(printf '%s' "$result" | cut -f3)"
+        if [[ "$status" == "ok" ]]; then
+            ok "${tag}：已签发，到期时间 ${not_after}"
         else
             warn "${tag}：未在缓存中找到有效证书（可能尚未签发、正在续期或缓存路径不同）。"
         fi
@@ -3138,6 +3299,7 @@ certificate_management_menu() {
 
 print_node_list() {
     local rows
+    local marker
     local tag
     local node_type
     local port
@@ -3152,23 +3314,28 @@ print_node_list() {
     local hop_enabled
     local hop_range
     local count=0
+    local pending_count=0
 
     if ! require_root; then
         return 1
     fi
-    rows=$(config_tool list-inbounds 2>/dev/null || true)
+    rows=$(node_tool list-details 2>/dev/null || true)
     if [[ -z "$rows" ]]; then
         notice "当前没有已创建的节点。"
         return 1
     fi
 
     echo "---------- 当前节点 ----------"
-    while IFS=$'\t' read -r tag node_type port network domain provider; do
-        [[ -n "$tag" ]] || continue
+    while IFS="$ROW_SEP" read -r marker tag node_type port network domain provider preferred has_uri handshake_domain obfs_enabled obfs_type hop_enabled hop_range; do
+        case "$marker" in
+        PENDING)
+            pending_count="$tag"
+            continue
+            ;;
+        NODE) ;;
+        *) continue ;;
+        esac
         count=$((count + 1))
-        preferred=$(node_state_tool get-field "$tag" "preferred_domain" 2>/dev/null || true)
-        has_uri=$(node_state_tool has-uri "$tag" 2>/dev/null || true)
-        handshake_domain=$(node_state_tool get-field "$tag" "reality_handshake_domain" 2>/dev/null || true)
         echo "${count}. ${tag}"
         echo "   类型：${node_type}"
         echo "   端口：${port}/${network^^}"
@@ -3179,15 +3346,11 @@ print_node_list() {
             echo "   Reality 握手域名：${handshake_domain}"
         fi
         if [[ "$node_type" == "hysteria2" ]]; then
-            IFS=$'\t' read -r obfs_enabled obfs_type _ \
-                <<<"$(config_tool hysteria2-obfs-info "$tag" 2>/dev/null || true)"
             if [[ "$obfs_enabled" == "yes" ]]; then
                 echo "   Hysteria2 混淆：${obfs_type}"
             else
                 echo "   Hysteria2 混淆：关闭"
             fi
-            hop_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
-            hop_range=$(node_state_tool get-field "$tag" "port_hopping_range" 2>/dev/null || true)
             if [[ "$hop_enabled" == "true" ]]; then
                 echo "   端口跳跃：${hop_range:-$HY2_PORT_HOP_RANGE}/UDP"
             else
@@ -3196,8 +3359,6 @@ print_node_list() {
         fi
         echo "   分享 URI：$([[ "$has_uri" == "yes" ]] && echo 已保存 || echo 未保存)"
     done <<<"$rows"
-    local pending_count
-    pending_count=$(node_state_tool list-pending 2>/dev/null | wc -l)
     if [[ "$pending_count" -gt 0 ]]; then
         notice "另有 ${pending_count} 条待清理的 Cloudflare 资源，请使用「重试待清理资源」。"
     fi
@@ -3222,7 +3383,7 @@ select_node_tag() {
         notice "当前没有已创建的节点。"
         return 1
     fi
-    while IFS=$'\t' read -r tag node_type port network domain provider; do
+    while IFS="$ROW_SEP" read -r tag node_type port network domain provider; do
         [[ -n "$tag" ]] || continue
         count=$((count + 1))
         tags+=("$tag")
@@ -3277,12 +3438,12 @@ select_modifiable_node_tag() {
     local -a ports=()
     local -a networks=()
 
-    rows=$(config_tool list-modifiable-nodes 2>/dev/null || true)
+    rows=$(node_tool modifiable-list 2>/dev/null || true)
     if [[ -z "$rows" ]]; then
         notice "当前没有可修改的 VLESS Reality 或 Hysteria2 节点。"
         return 1
     fi
-    while IFS=$'\t' read -r tag node_type port network kind detail; do
+    while IFS="$ROW_SEP" read -r tag node_type port network kind detail hop_enabled hop_range; do
         [[ -n "$tag" ]] || continue
         count=$((count + 1))
         tags+=("$tag")
@@ -3299,8 +3460,6 @@ select_modifiable_node_tag() {
         reality) echo "   当前握手域名：${detail:--}" ;;
         hysteria2)
             echo "   当前混淆：${detail:--}"
-            hop_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
-            hop_range=$(node_state_tool get-field "$tag" "port_hopping_range" 2>/dev/null || true)
             if [[ "$hop_enabled" == "true" ]]; then
                 echo "   端口跳跃：${hop_range:-$HY2_PORT_HOP_RANGE}/UDP"
             else
@@ -3365,6 +3524,27 @@ reload_sing_box_for_node_edit() {
     run_as_root systemctl restart "$SERVICE_NAME"
 }
 
+restore_node_edit_runtime() {
+    local snapshot="$1"
+    local ensure_running="${2:-0}"
+
+    restore_config_backup "$snapshot" ||
+        warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
+    if [[ "$ensure_running" -eq 1 ]]; then
+        if ! reload_sing_box_for_node_edit >/dev/null 2>&1; then
+            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        fi
+        if ! is_service_active; then
+            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        fi
+        if ! is_service_active; then
+            warn "恢复修改前配置后 ${APP_NAME} 未正常运行。"
+            show_service_failure
+        fi
+    fi
+    rm -f -- "$snapshot"
+}
+
 apply_node_config_change() {
     local action="$1"
     local snapshot
@@ -3390,15 +3570,10 @@ apply_node_config_change() {
         rm -f -- "$snapshot"
         return 1
     fi
-    if ! ensure_config_access; then
-        restore_config_backup "$snapshot" || true
+    if ! validate_config_change_or_restore "$snapshot" \
+        "新配置校验失败，未重载服务。" \
+        "恢复原配置失败，请手动检查 ${CONFIG_FILE}。" "$binary"; then
         rm -f -- "$snapshot"
-        return 1
-    fi
-    if ! validate_config_with "$binary"; then
-        restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
-        rm -f -- "$snapshot"
-        warn "新配置校验失败，未重载服务。"
         return 1
     fi
 
@@ -3407,26 +3582,20 @@ apply_node_config_change() {
     fi
     if [[ "$was_active" -eq 1 ]]; then
         if ! reload_sing_box_for_node_edit; then
-            restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
-            reload_sing_box_for_node_edit >/dev/null 2>&1 || true
-            rm -f -- "$snapshot"
+            restore_node_edit_runtime "$snapshot" 1
             warn "${APP_NAME} 重载或重启失败，已尝试恢复原配置。"
             show_service_failure
             return 1
         fi
         sleep 1
         if ! is_service_active; then
-            restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
-            reload_sing_box_for_node_edit >/dev/null 2>&1 || true
-            rm -f -- "$snapshot"
+            restore_node_edit_runtime "$snapshot" 1
             warn "${APP_NAME} 应用新配置后未正常运行，已尝试恢复原配置。"
             show_service_failure
             return 1
         fi
         if ! wait_for_node_listener "$SELECTED_NODE_PORT" "$SELECTED_NODE_NETWORK"; then
-            restore_config_backup "$snapshot" || warn "恢复原配置失败，请手动检查 ${CONFIG_FILE}。"
-            reload_sing_box_for_node_edit >/dev/null 2>&1 || true
-            rm -f -- "$snapshot"
+            restore_node_edit_runtime "$snapshot" 1
             warn "节点监听检查失败，已尝试恢复原配置。"
             return 1
         fi
@@ -3443,22 +3612,12 @@ save_modified_node_info() {
     local kind="$2"
     local hop_enabled="${3:-}"
     local hop_range="${4:-}"
-    local patch_file
     local uri
 
-    patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.node-state.XXXXXX") || return 1
-    if ! prepare_modified_node_state "$tag" "$kind" "$patch_file" \
-        "$hop_enabled" "$hop_range"; then
-        rm -f -- "$patch_file"
-        return 1
-    fi
-    if ! node_state_tool upsert "$tag" "$patch_file"; then
-        rm -f -- "$patch_file"
+    if ! uri=$(node_tool update-meta "$tag" "$kind" "$hop_enabled" "$hop_range"); then
         warn "写入节点信息失败，请手动检查 ${NODE_STATE_FILE}。"
         return 1
     fi
-    rm -f -- "$patch_file"
-    uri=$(node_state_tool get-uri "$tag" 2>/dev/null || true)
     if [[ -z "$uri" ]]; then
         warn "读取更新后的节点 URI 失败。"
         return 1
@@ -3491,24 +3650,14 @@ apply_node_config_change_and_state() {
     NODE_EDIT_SERVICE_WAS_ACTIVE=0
 
     if ! uri=$(save_modified_node_info "$tag" "$kind" "$hop_enabled" "$hop_range"); then
-        restore_config_backup "$snapshot" ||
-            warn "恢复修改前的 sing-box 配置失败，请手动检查 ${CONFIG_FILE}。"
         if [[ "$service_was_active" -eq 1 ]]; then
-            if ! reload_sing_box_for_node_edit >/dev/null 2>&1; then
-                run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            fi
-            if ! is_service_active; then
-                run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            fi
-            if ! is_service_active; then
-                warn "恢复修改前配置后 ${APP_NAME} 未正常运行。"
-                show_service_failure
-            fi
+            restore_node_edit_runtime "$snapshot" 1
+        else
+            restore_node_edit_runtime "$snapshot"
         fi
         restore_node_state_backup ||
             warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
         clear_node_state_backup
-        rm -f -- "$snapshot"
         warn "写入节点信息失败，已恢复原配置和节点状态。"
         return 1
     fi
@@ -3732,14 +3881,16 @@ print_hysteria2_hop_notice() {
 set_hysteria2_port_hopping() {
     local tag="$1"
     local port="$2"
+    local state_has_uri
     local state_enabled
     local service_active=0
     local target_enabled
     local answer
     local uri
 
-    state_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
-    if [[ "$(node_state_tool has-uri "$tag" 2>/dev/null || true)" != "yes" ]]; then
+    IFS="$ROW_SEP" read -r state_has_uri state_enabled _ \
+        <<<"$(node_state_tool edit-info "$tag" 2>/dev/null || true)"
+    if [[ "$state_has_uri" != "yes" ]]; then
         warn "节点 ${tag} 没有保存分享 URI，无法更新端口跳跃节点信息。"
         return 1
     fi
@@ -3891,7 +4042,7 @@ modify_reality_node() {
     echo
     echo -e "${yellow}修改 VLESS Reality 节点${none}"
     echo "----------------------------------------------------------------"
-    IFS=$'\t' read -r current_domain target_port \
+    IFS="$ROW_SEP" read -r current_domain target_port \
         <<<"$(config_tool reality-info "$tag" 2>/dev/null || true)"
     if [[ -z "$current_domain" ]]; then
         warn "读取 Reality 节点配置失败。"
@@ -3930,6 +4081,7 @@ modify_reality_node() {
 
 modify_hysteria2_node() {
     local tag="$SELECTED_NODE_TAG"
+    local state_has_uri
     local enabled
     local current_type
     local hop_enabled
@@ -3945,18 +4097,18 @@ modify_hysteria2_node() {
     local config_type=""
     local config_password=""
 
-    IFS=$'\t' read -r enabled current_type _ \
+    IFS="$ROW_SEP" read -r enabled current_type _ \
         <<<"$(config_tool hysteria2-obfs-info "$tag" 2>/dev/null || true)"
     if [[ "$enabled" != "yes" && "$enabled" != "no" ]]; then
         warn "读取 Hysteria2 混淆配置失败。"
         return 1
     fi
-    if [[ "$(node_state_tool has-uri "$tag" 2>/dev/null || true)" != "yes" ]]; then
+    IFS="$ROW_SEP" read -r state_has_uri hop_enabled hop_range \
+        <<<"$(node_state_tool edit-info "$tag" 2>/dev/null || true)"
+    if [[ "$state_has_uri" != "yes" ]]; then
         warn "节点 ${tag} 没有保存分享 URI，无法安全生成修改后的节点信息。"
         return 1
     fi
-    hop_enabled=$(node_state_tool get-field "$tag" "port_hopping_enabled" 2>/dev/null || true)
-    hop_range=$(node_state_tool get-field "$tag" "port_hopping_range" 2>/dev/null || true)
     if hy2_port_hopping_service_active; then
         hop_service_active=1
     fi
@@ -4067,7 +4219,7 @@ modify_hysteria2_node() {
             "$tag" "$config_mode" "$config_type" "$config_password"); then
             return 1
         fi
-        IFS=$'\t' read -r enabled current_type _ \
+        IFS="$ROW_SEP" read -r enabled current_type _ \
             <<<"$(config_tool hysteria2-obfs-info "$tag" 2>/dev/null || true)"
         echo
         ok "Hysteria2 节点混淆配置已更新。"
@@ -4111,29 +4263,15 @@ remove_inbound_with_restart() {
         restore_config_backup "$CONFIG_BACKUP_FILE" || true
         return 1
     fi
-    if ! ensure_config_access; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        return 1
-    fi
-    if ! validate_config_with "$SING_BOX_BIN"; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        warn "删除节点后的配置校验失败，已恢复原配置。"
+    if ! validate_config_change_or_restore "$CONFIG_BACKUP_FILE" \
+        "删除节点后的配置校验失败，已恢复原配置。"; then
         return 1
     fi
 
     if is_service_active; then
-        if ! run_as_root systemctl restart "$SERVICE_NAME"; then
-            restore_config_backup "$CONFIG_BACKUP_FILE" || true
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            warn "删除节点后重启服务失败，已恢复原配置。"
-            return 1
-        fi
-        sleep 1
-        if ! is_service_active; then
-            restore_config_backup "$CONFIG_BACKUP_FILE" || true
-            run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            warn "删除节点后服务未正常运行，已恢复原配置。"
-            show_service_failure
+        if ! restart_service_with_config_rollback "$CONFIG_BACKUP_FILE" \
+            "删除节点后重启服务失败，已恢复原配置。" \
+            "删除节点后服务未正常运行，已恢复原配置。"; then
             return 1
         fi
     fi
@@ -4148,7 +4286,6 @@ delete_node() {
     local domain
     local provider
     local base_domain=""
-    local state_base_domain=""
     local record_id=""
     local proxied="false"
     local origin_rule_ok="0"
@@ -4168,37 +4305,14 @@ delete_node() {
     fi
     select_node_tag || return 1
     tag="$SELECTED_NODE_TAG"
-    IFS=$'\t' read -r tag node_type port network domain provider \
-        <<<"$(config_tool inbound-info "$tag" 2>/dev/null || true)"
+    IFS="$ROW_SEP" read -r tag node_type port network domain provider \
+        base_domain record_id proxied origin_rule_ok origin_rule_id \
+        origin_rule_port preferred_domain uri \
+        <<<"$(node_tool delete-info "$tag" 2>/dev/null || true)"
     if [[ -z "$node_type" ]]; then
         warn "读取节点信息失败。"
         return 1
     fi
-
-    if [[ -n "$provider" ]]; then
-        base_domain=$(config_tool cert-base "$provider" 2>/dev/null || true)
-    fi
-    state_base_domain=$(node_state_tool get-field "$tag" "base_domain" 2>/dev/null || true)
-    [[ -n "$state_base_domain" ]] && base_domain="$state_base_domain"
-    record_id=$(node_state_tool get-field "$tag" "record_id" 2>/dev/null || true)
-    proxied=$(node_state_tool get-field "$tag" "proxied" 2>/dev/null || true)
-    origin_rule_ok=$(node_state_tool get-field "$tag" "origin_rule_ok" 2>/dev/null || true)
-    origin_rule_id=$(node_state_tool get-field "$tag" "origin_rule_id" 2>/dev/null || true)
-    origin_rule_port=$(node_state_tool get-field "$tag" "origin_rule_port" 2>/dev/null || true)
-    preferred_domain=$(node_state_tool get-field "$tag" "preferred_domain" 2>/dev/null || true)
-    uri=$(node_state_tool get-uri "$tag" 2>/dev/null || true)
-    if [[ -z "$proxied" ]]; then
-        if [[ "$tag" == "vless-ws-tls" ]]; then
-            proxied="true"
-        else
-            proxied="false"
-        fi
-    fi
-    case "$origin_rule_ok" in
-    true | 1) origin_rule_ok="1" ;;
-    *) origin_rule_ok="0" ;;
-    esac
-    [[ -n "$origin_rule_port" ]] || origin_rule_port="0"
 
     read -rp "确认删除节点 ${tag}? [y/N]: " answer || return 1
     if ! answer_is_yes "$answer"; then
@@ -4270,12 +4384,12 @@ retry_pending_cleanup() {
     if ! require_root; then
         return 1
     fi
-    rows=$(node_state_tool list-pending 2>/dev/null || true)
+    rows=$(node_tool pending-list 2>/dev/null || true)
     if [[ -z "$rows" ]]; then
         notice "没有待清理的节点资源。"
         return 0
     fi
-    while IFS=$'\t' read -r tag node_type domain provider base_domain record_id proxied; do
+    while IFS="$ROW_SEP" read -r tag node_type domain provider base_domain record_id proxied active; do
         [[ -n "$tag" ]] || continue
         count=$((count + 1))
         echo "${count}. ${tag}：${domain}（证书组：${provider:--}）"
@@ -4286,9 +4400,9 @@ retry_pending_cleanup() {
         return 0
     fi
 
-    while IFS=$'\t' read -r tag node_type domain provider base_domain record_id proxied; do
+    while IFS="$ROW_SEP" read -r tag node_type domain provider base_domain record_id proxied active; do
         [[ -n "$tag" ]] || continue
-        if [[ "$(config_tool has-inbound "$tag" 2>/dev/null || true)" == "yes" ]]; then
+        if [[ "$active" == "yes" ]]; then
             warn "${tag}：本地节点仍然存在，跳过资源清理。"
             failed=1
             continue
@@ -4364,8 +4478,56 @@ restore_config_backup() {
     ensure_config_access
 }
 
-apply_inbound_patch() {
-    local patch_file="$1"
+validate_config_change_or_restore() {
+    local backup_file="$1"
+    local invalid_message="$2"
+    local restore_failure_message="${3:-}"
+    local validator_binary="${4:-$SING_BOX_BIN}"
+
+    if ! ensure_config_access; then
+        if ! restore_config_backup "$backup_file" &&
+            [[ -n "$restore_failure_message" ]]; then
+            warn "$restore_failure_message"
+        fi
+        return 1
+    fi
+    if ! validate_config_with "$validator_binary"; then
+        if ! restore_config_backup "$backup_file" &&
+            [[ -n "$restore_failure_message" ]]; then
+            warn "$restore_failure_message"
+        fi
+        [[ -n "$invalid_message" ]] && warn "$invalid_message"
+        return 1
+    fi
+}
+
+restart_service_with_config_rollback() {
+    local backup_file="$1"
+    local restart_failure_message="$2"
+    local inactive_message="$3"
+    local show_restart_failure="${4:-0}"
+
+    if ! run_as_root systemctl restart "$SERVICE_NAME"; then
+        restore_config_backup "$backup_file" || true
+        run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        warn "$restart_failure_message"
+        if [[ "$show_restart_failure" -eq 1 ]]; then
+            show_service_failure
+        fi
+        return 1
+    fi
+    sleep 1
+    if ! is_service_active; then
+        restore_config_backup "$backup_file" || true
+        run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+        warn "$inactive_message"
+        show_service_failure
+        return 1
+    fi
+}
+
+apply_inbound_action() {
+    local action="$1"
     local was_active=0
 
     if ! backup_config_once; then
@@ -4373,17 +4535,12 @@ apply_inbound_patch() {
         return 1
     fi
 
-    if ! merge_inbound_config "$patch_file"; then
+    if ! config_tool "$action"; then
         restore_config_backup "$CONFIG_BACKUP_FILE" || true
         return 1
     fi
-    if ! ensure_config_access; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        return 1
-    fi
-    if ! validate_config_with "$SING_BOX_BIN"; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        warn "新配置校验失败，已恢复原配置。"
+    if ! validate_config_change_or_restore "$CONFIG_BACKUP_FILE" \
+        "新配置校验失败，已恢复原配置。"; then
         return 1
     fi
 
@@ -4396,20 +4553,9 @@ apply_inbound_patch() {
         return 0
     fi
 
-    if ! run_as_root systemctl restart "$SERVICE_NAME"; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-        warn "重启 ${APP_NAME} 失败，已恢复原配置。"
-        show_service_failure
-        return 1
-    fi
-
-    sleep 1
-    if ! is_service_active; then
-        restore_config_backup "$CONFIG_BACKUP_FILE" || true
-        run_as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-        warn "${APP_NAME} 未正常运行，已恢复原配置。"
-        show_service_failure
+    if ! restart_service_with_config_rollback "$CONFIG_BACKUP_FILE" \
+        "重启 ${APP_NAME} 失败，已恢复原配置。" \
+        "${APP_NAME} 未正常运行，已恢复原配置。" 1; then
         return 1
     fi
 
@@ -4421,18 +4567,18 @@ prepare_tls_node_context() {
     local proxied="${2:-no}"
     local origin_port="${3:-}"
     local token
+    local wildcard
     local existing_domain
+    local cleanup_pending
     local candidate
     local label
     local detected_ip
     local public_ip
     local in_use
     local record_exists
-    local dns_result
     local dns_status
-    local -a dns_fields=()
-    local origin_rule_result
-    local origin_rule_id
+    local marker
+    local field4
 
     TLS_NODE_RECORD_ID=""
     TLS_NODE_ORIGIN_RULE_ID=""
@@ -4472,12 +4618,12 @@ prepare_tls_node_context() {
         warn "证书组标签包含不支持的字符。"
         return 1
     fi
-    if [[ "$(config_tool cert-wildcard "$SELECTED_CERT_TAG" 2>/dev/null || true)" != "yes" ]]; then
+    IFS="$ROW_SEP" read -r wildcard _ token \
+        <<<"$(config_tool cert-summary "$SELECTED_CERT_TAG" 2>/dev/null || true)"
+    if [[ "$wildcard" != "yes" ]]; then
         warn "证书组 ${SELECTED_CERT_TAG} 不是泛域名证书，无法用于随机子域名。"
         return 1
     fi
-
-    token=$(config_tool cert-token "$SELECTED_CERT_TAG" 2>/dev/null || true)
     if [[ -z "$token" ]]; then
         warn "证书组 ${SELECTED_CERT_TAG} 缺少 Cloudflare API Token。"
         return 1
@@ -4489,9 +4635,9 @@ prepare_tls_node_context() {
         fi
     fi
 
-    existing_domain=$(config_tool node-domain "$node_tag" 2>/dev/null || true)
-    if [[ -z "$existing_domain" &&
-        "$(node_state_tool get-field "$node_tag" "cleanup_pending" 2>/dev/null || true)" == "true" ]]; then
+    IFS="$ROW_SEP" read -r existing_domain cleanup_pending \
+        <<<"$(node_tool tls-context "$node_tag" 2>/dev/null || true)"
+    if [[ -z "$existing_domain" && "$cleanup_pending" == "true" ]]; then
         warn "节点 ${node_tag} 存在待清理的 Cloudflare 资源。"
         warn "请先在节点管理中执行「重试待清理资源」，再重新创建节点。"
         return 1
@@ -4549,34 +4695,37 @@ prepare_tls_node_context() {
     LAST_PUBLIC_IPV4="$public_ip"
 
     TLS_NODE_ORIGIN_RULE_OK=0
-    if [[ "$proxied" == "yes" ]]; then
-        if origin_rule_result=$(cloudflare_tool ensure-origin-rule "$token" \
-            "$SELECTED_CERT_BASE" "$TLS_NODE_DOMAIN" "$origin_port"); then
-            TLS_NODE_ORIGIN_RULE_OK=1
-            origin_rule_id=$(printf '%s\n' "$origin_rule_result" | cut -f4)
-            TLS_NODE_ORIGIN_RULE_ID="$origin_rule_id"
-            notice "Cloudflare Origin Rule 已确保：${TLS_NODE_DOMAIN}:443 -> ${origin_port}"
-        else
-            warn "Cloudflare Origin Rule 创建或更新失败；将继续创建节点。"
-            warn "请稍后手动检查 Origin Write 权限，并为 ${TLS_NODE_DOMAIN} 配置 443 -> ${origin_port}。"
-        fi
-    fi
-
+    dns_status=""
     if [[ "$proxied" == "yes" ]]; then
         notice "正在通过 Cloudflare API 写入已开启小黄云的 A 记录..."
     else
         notice "正在通过 Cloudflare API 写入 DNS-only A 记录..."
     fi
-    dns_result=$(cloudflare_tool ensure-record "$token" \
+    while IFS="$ROW_SEP" read -r marker _ _ field4 _; do
+        case "$marker" in
+        ORIGIN_OK)
+            TLS_NODE_ORIGIN_RULE_OK=1
+            TLS_NODE_ORIGIN_RULE_ID="$field4"
+            notice "Cloudflare Origin Rule 已确保：${TLS_NODE_DOMAIN}:443 -> ${origin_port}"
+            ;;
+        ORIGIN_FAIL)
+            warn "Cloudflare Origin Rule 创建或更新失败；将继续创建节点。"
+            warn "请稍后手动检查 Origin Write 权限，并为 ${TLS_NODE_DOMAIN} 配置 443 -> ${origin_port}。"
+            ;;
+        DNS_OK | DNS_PENDING)
+            dns_status="$marker"
+            TLS_NODE_RECORD_ID="$field4"
+            ;;
+        esac
+    done < <(cloudflare_tool ensure-node-dns "$token" \
         "$SELECTED_CERT_BASE" "$TLS_NODE_DOMAIN" "$public_ip" \
+        "$([[ "$proxied" == "yes" ]] && printf '%s' "$origin_port")" \
         "$DNS_PROPAGATION_TIMEOUT" "$DNS_INITIAL_DELAY" "$DNS_POLL_INTERVAL" \
-        "$proxied") || {
+        "$proxied")
+    if [[ -z "$dns_status" ]]; then
         warn "Cloudflare A 记录创建或 DNS 生效等待失败。"
         return 1
-    }
-    IFS=$'\t' read -r -a dns_fields <<<"$dns_result"
-    dns_status="${dns_fields[0]:-}"
-    TLS_NODE_RECORD_ID="${dns_fields[3]:-}"
+    fi
     if [[ "$dns_status" == "DNS_OK" ]]; then
         if [[ "$proxied" == "yes" ]]; then
             notice "Cloudflare 代理记录已验证：${TLS_NODE_DOMAIN}"
@@ -4613,40 +4762,15 @@ save_node_state() {
     local preferred_domain="${13}"
     local uri="${14}"
     local cleanup_pending="${15:-no}"
-    local patch_file
-    local proxied_bool="false"
-    local origin_rule_bool="false"
-    local cleanup_bool="false"
 
-    [[ "$proxied" == "yes" ]] && proxied_bool="true"
-    [[ "$origin_rule_ok" -eq 1 ]] && origin_rule_bool="true"
-    [[ "$cleanup_pending" == "yes" ]] && cleanup_bool="true"
-    patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.state.XXXXXX") || return 1
-    cat >"$patch_file" <<EOF
-{
-  "type": "${node_type}",
-  "domain": "${domain}",
-  "port": ${port:-0},
-  "network": "${network}",
-  "certificate_group": "${certificate_group}",
-  "base_domain": "${base_domain}",
-  "record_id": "${record_id}",
-  "proxied": ${proxied_bool},
-  "origin_rule_ok": ${origin_rule_bool},
-  "origin_rule_id": "${origin_rule_id}",
-  "origin_rule_port": ${origin_rule_port:-0},
-  "preferred_domain": "${preferred_domain}",
-  "uri": "${uri}",
-  "cleanup_pending": ${cleanup_bool},
-  "updated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-    if ! node_state_tool upsert "$tag" "$patch_file"; then
-        rm -f -- "$patch_file"
+    if ! node_state_tool upsert-fields < \
+        <(printf '%s\0' "$tag" "$node_type" "$domain" "$port" "$network" \
+            "$certificate_group" "$base_domain" "$record_id" "$proxied" \
+            "$origin_rule_ok" "$origin_rule_id" "$origin_rule_port" \
+            "$preferred_domain" "$uri" "$cleanup_pending"); then
         warn "节点 ${tag} 已生成，但保存节点状态失败。"
         return 1
     fi
-    rm -f -- "$patch_file"
 }
 
 cleanup_cloudflare_node_resources() {
@@ -4656,6 +4780,9 @@ cleanup_cloudflare_node_resources() {
     local record_id="$4"
     local proxied="$5"
     local token
+    local marker
+    local origin_ok=0
+    local record_ok=0
     local failed=0
 
     [[ -n "$certificate_group" && -n "$base_domain" && -n "$domain" ]] || return 0
@@ -4665,23 +4792,28 @@ cleanup_cloudflare_node_resources() {
         return 1
     fi
 
-    if [[ "$proxied" == "yes" ]]; then
-        if ! cloudflare_tool delete-origin-rule "$token" "$base_domain" "$domain" >/dev/null; then
-            warn "删除 ${domain} 的 Cloudflare Origin Rule 失败。"
-            failed=1
-        fi
+    while IFS="$ROW_SEP" read -r marker _; do
+        case "$marker" in
+        ORIGIN_OK) origin_ok=1 ;;
+        RECORD_OK) record_ok=1 ;;
+        esac
+    done < <(cloudflare_tool cleanup-node-dns "$token" \
+        "$base_domain" "$domain" "$record_id" "$proxied")
+    if [[ "$proxied" == "yes" && "$origin_ok" -eq 0 ]]; then
+        warn "删除 ${domain} 的 Cloudflare Origin Rule 失败。"
+        failed=1
     fi
-    if ! cloudflare_tool delete-record "$token" "$base_domain" "$domain" "$record_id" >/dev/null; then
+    if [[ "$record_ok" -eq 0 ]]; then
         warn "删除 ${domain} 的 Cloudflare A 记录失败。"
         failed=1
     fi
     return "$failed"
 }
 
-apply_tls_inbound_patch() {
-    local patch_file="$1"
+apply_tls_inbound_action() {
+    local action="$1"
 
-    if apply_inbound_patch "$patch_file"; then
+    if apply_inbound_action "$action"; then
         return 0
     fi
     if [[ -z "$TLS_NODE_PREVIOUS_DOMAIN" ]]; then
@@ -4696,6 +4828,37 @@ apply_tls_inbound_patch() {
         fi
     fi
     return 1
+}
+
+commit_tls_node() {
+    local cleanup_on_state_failure="$1"
+    local keep_state_backup="$2"
+    local inbound_action="$3"
+    local tag="$4"
+    local port="$5"
+    local network="$6"
+    local preferred="$7"
+    local uri="$8"
+
+    if ! save_node_state "$tag" "$tag" "$TLS_NODE_DOMAIN" "$port" "$network" \
+        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
+        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
+        "$TLS_NODE_ORIGIN_PORT" "$preferred" "$uri"; then
+        restore_node_state_backup ||
+            warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
+        clear_node_state_backup
+        if [[ "$cleanup_on_state_failure" -eq 1 ]]; then
+            cleanup_new_hysteria2_tls_resources || true
+        fi
+        return 1
+    fi
+    if ! apply_tls_inbound_action "$inbound_action"; then
+        restore_failed_tls_state
+        return 1
+    fi
+    if [[ "$keep_state_backup" -eq 0 ]]; then
+        clear_node_state_backup
+    fi
 }
 
 generate_reality_short_id() {
@@ -4721,102 +4884,6 @@ generate_reality_short_id() {
     return 1
 }
 
-merge_inbound_config() {
-    local patch_file="$1"
-
-    run_as_root python3 - "$CONFIG_FILE" "$patch_file" <<'PY'
-import json
-import os
-import stat
-import sys
-import tempfile
-from pathlib import Path
-
-config_path = Path(sys.argv[1])
-patch_path = Path(sys.argv[2])
-
-try:
-    patch = json.loads(patch_path.read_text(encoding="utf-8"))
-    if not isinstance(patch, dict):
-        raise ValueError("节点配置必须是 JSON 对象")
-
-    if config_path.exists() and config_path.stat().st_size > 0:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    else:
-        config = {
-            "log": {"level": "info", "timestamp": True},
-            "inbounds": [],
-            "outbounds": [{"type": "direct", "tag": "direct"}],
-        }
-
-    if not isinstance(config, dict):
-        raise ValueError("配置文件根节点必须是 JSON 对象")
-
-    inbounds = config.setdefault("inbounds", [])
-    if not isinstance(inbounds, list):
-        raise ValueError("inbounds 必须是数组")
-
-    tag = patch.get("tag")
-    port = int(patch["listen_port"])
-
-    def inbound_network(inbound):
-        inbound_type = str(inbound.get("type", "")).lower()
-        if inbound_type in {"hysteria2", "tuic"}:
-            return "udp"
-        network = inbound.get("network")
-        return str(network).lower() if network else "tcp"
-
-    patch_network = inbound_network(patch)
-    for inbound in inbounds:
-        if not isinstance(inbound, dict):
-            continue
-        if (
-            inbound.get("tag") != tag
-            and inbound.get("listen_port") == port
-            and inbound_network(inbound) == patch_network
-        ):
-            occupied_by = inbound.get("tag", "未命名节点")
-            raise ValueError(
-                f"{patch_network.upper()} 监听端口 {port} 已被节点 {occupied_by} 占用"
-            )
-
-    replaced = False
-    for index, inbound in enumerate(inbounds):
-        if isinstance(inbound, dict) and inbound.get("tag") == tag:
-            inbounds[index] = patch
-            replaced = True
-            break
-    if not replaced:
-        inbounds.append(patch)
-
-    outbounds = config.setdefault("outbounds", [])
-    if not isinstance(outbounds, list):
-        raise ValueError("outbounds 必须是数组")
-    if not outbounds:
-        config["outbounds"] = [{"type": "direct", "tag": "direct"}]
-
-    mode = stat.S_IMODE(config_path.stat().st_mode) if config_path.exists() else 0o640
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".config.", dir=str(config_path.parent)
-    )
-    try:
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as config_file:
-            json.dump(config, config_file, ensure_ascii=False, indent=2)
-            config_file.write("\n")
-        os.chmod(temporary_name, mode)
-        os.replace(temporary_name, config_path)
-    except Exception:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
-except Exception as exc:
-    print(f"更新配置文件失败：{exc}", file=sys.stderr)
-    sys.exit(1)
-PY
-}
-
 generate_vless_reality_vision() {
     local binary
     local server
@@ -4831,7 +4898,6 @@ generate_vless_reality_vision() {
     local short_id
     local node_name="VLESS_REALITY"
     local node_tag="vless-reality-vision"
-    local patch_file
     local vless_url
 
     echo
@@ -4893,42 +4959,6 @@ generate_vless_reality_vision() {
         return 1
     }
 
-    if ! make_work_dir; then
-        warn "创建临时目录失败。"
-        return 1
-    fi
-    patch_file="${WORK_DIR}/vless-reality.json"
-    cat >"$patch_file" <<EOF
-{
-  "type": "vless",
-  "tag": "${node_tag}",
-  "listen": "::",
-  "listen_port": ${port},
-  "users": [
-    {
-      "name": "default",
-      "uuid": "${uuid}",
-      "flow": "xtls-rprx-vision"
-    }
-  ],
-  "tls": {
-    "enabled": true,
-    "server_name": "${sni}",
-    "reality": {
-      "enabled": true,
-      "handshake": {
-        "server": "${sni}",
-        "server_port": ${target_port}
-      },
-      "private_key": "${private_key}",
-      "short_id": [
-        "${short_id}"
-      ]
-    }
-  }
-}
-EOF
-
     if ! backup_node_state; then
         warn "备份节点状态失败，已取消创建 VLESS Reality 节点。"
         return 1
@@ -4941,7 +4971,9 @@ EOF
         clear_node_state_backup
         return 1
     fi
-    if ! apply_inbound_patch "$patch_file"; then
+    if ! apply_inbound_action apply-vless-reality < \
+        <(printf '%s\0' "$node_tag" "$port" "$uuid" "$sni" "$target_port" \
+            "$private_key" "$short_id"); then
         restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
         clear_node_state_backup
         return 1
@@ -5007,7 +5039,6 @@ confirm_node_overwrite() {
 generate_anytls_node() {
     local port
     local password
-    local patch_file
     local uri
 
     echo
@@ -5026,49 +5057,16 @@ generate_anytls_node() {
     }
     prepare_tls_node_context "anytls" || return 1
 
-    patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.anytls.XXXXXX") || return 1
     if ! backup_node_state; then
-        rm -f -- "$patch_file"
         warn "备份节点状态失败，已取消创建 AnyTLS 节点。"
         return 1
     fi
-    cat >"$patch_file" <<EOF
-{
-  "type": "anytls",
-  "tag": "anytls",
-  "listen": "::",
-  "listen_port": ${port},
-  "users": [
-    {
-      "name": "default",
-      "password": "${password}"
-    }
-  ],
-  "tls": {
-    "enabled": true,
-    "server_name": "${TLS_NODE_DOMAIN}",
-    "certificate_provider": "${TLS_NODE_CERT_TAG}"
-  }
-}
-EOF
 
     uri="anytls://${password}@${TLS_NODE_DOMAIN}:${port}/?sni=${TLS_NODE_DOMAIN}&insecure=0#AnyTLS"
-    if ! save_node_state "anytls" "anytls" "$TLS_NODE_DOMAIN" "$port" "tcp" \
-        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
-        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
-        "$TLS_NODE_ORIGIN_PORT" "" "$uri"; then
-        rm -f -- "$patch_file"
-        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
-        clear_node_state_backup
-        return 1
-    fi
-    if ! apply_tls_inbound_patch "$patch_file"; then
-        rm -f -- "$patch_file"
-        restore_failed_tls_state
-        return 1
-    fi
-    rm -f -- "$patch_file"
-    clear_node_state_backup
+    commit_tls_node 0 0 apply-anytls "anytls" \
+        "$port" "tcp" "" "$uri" < \
+        <(printf '%s\0' "$port" "$password" "$TLS_NODE_DOMAIN" \
+            "$TLS_NODE_CERT_TAG") || return 1
     if is_service_active; then
         wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
             "$ACME_CERT_WAIT_TIMEOUT" || true
@@ -5099,12 +5097,10 @@ EOF
 generate_hysteria2_node() {
     local port
     local password
-    local patch_file
     local uri
     local enable_obfs
     local obfs_type=""
     local obfs_secret=""
-    local obfs_block=""
     local obfs_query=""
     local enable_port_hopping
     local hop_requested=0
@@ -5140,15 +5136,9 @@ generate_hysteria2_node() {
         return 1
         ;;
     esac
-    if node_state_tool get-field "hysteria2" "domain" >/dev/null 2>&1 ||
-        [[ "$(config_tool has-inbound "hysteria2" 2>/dev/null || true)" == "yes" ]]; then
-        node_existed=1
-    fi
-    previous_hop_enabled=$(node_state_tool get-field "hysteria2" "port_hopping_enabled" 2>/dev/null || true)
-    previous_hop_port=$(node_state_tool get-field "hysteria2" "port" 2>/dev/null || true)
-    if [[ -z "$previous_hop_port" ]]; then
-        previous_hop_port=$(config_tool inbound-info "hysteria2" 2>/dev/null | cut -f3 || true)
-    fi
+    IFS="$ROW_SEP" read -r node_existed previous_hop_enabled previous_hop_port \
+        <<<"$(node_tool hysteria-history "hysteria2" 2>/dev/null || true)"
+    node_existed="${node_existed:-0}"
     if [[ "$previous_hop_enabled" != "true" ]] &&
         hy2_port_hopping_service_active; then
         previous_hop_enabled="true"
@@ -5179,24 +5169,13 @@ generate_hysteria2_node() {
     esac
 
     if [[ -n "$obfs_type" ]]; then
-        obfs_block=$(cat <<EOF
-,
-  "obfs": {
-    "type": "${obfs_type}",
-    "password": "${obfs_secret}"
-  }
-EOF
-)
         obfs_query="&obfs=${obfs_type}&obfs-password=${obfs_secret}"
     fi
-    patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.hysteria2.XXXXXX") || return 1
     if ! backup_node_state; then
-        rm -f -- "$patch_file"
         warn "备份节点状态失败，已取消创建 Hysteria2 节点。"
         return 1
     fi
     if ! prepare_tls_node_context "hysteria2"; then
-        rm -f -- "$patch_file"
         restore_node_state_backup ||
             warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
         clear_node_state_backup
@@ -5206,47 +5185,11 @@ EOF
     if [[ -z "$TLS_NODE_PREVIOUS_DOMAIN" ]]; then
         cleanup_tls=1
     fi
-    cat >"$patch_file" <<EOF
-{
-  "type": "hysteria2",
-  "tag": "hysteria2",
-  "listen": "::",
-  "listen_port": ${port},
-  "users": [
-    {
-      "name": "default",
-      "password": "${password}"
-    }
-  ],
-  "tls": {
-    "enabled": true,
-    "server_name": "${TLS_NODE_DOMAIN}",
-    "certificate_provider": "${TLS_NODE_CERT_TAG}",
-    "alpn": [
-      "h3"
-    ]
-  },
-  "masquerade": "https://www.python.org/"${obfs_block}
-}
-EOF
-
     uri="hysteria2://${password}@${TLS_NODE_DOMAIN}:${port}/?sni=${TLS_NODE_DOMAIN}&insecure=0${obfs_query}#Hysteria2"
-    if ! save_node_state "hysteria2" "hysteria2" "$TLS_NODE_DOMAIN" "$port" "udp" \
-        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
-        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
-        "$TLS_NODE_ORIGIN_PORT" "" "$uri"; then
-        rm -f -- "$patch_file"
-        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
-        clear_node_state_backup
-        cleanup_new_hysteria2_tls_resources || true
-        return 1
-    fi
-    if ! apply_tls_inbound_patch "$patch_file"; then
-        rm -f -- "$patch_file"
-        restore_failed_tls_state
-        return 1
-    fi
-    rm -f -- "$patch_file"
+    commit_tls_node 1 1 apply-hysteria2 "hysteria2" \
+        "$port" "udp" "" "$uri" < \
+        <(printf '%s\0' "$port" "$password" "$TLS_NODE_DOMAIN" \
+            "$TLS_NODE_CERT_TAG" "$obfs_type" "$obfs_secret") || return 1
     if [[ "$hop_requested" -eq 1 ]]; then
         if ! enable_hy2_port_hopping "$port"; then
             warn "创建 Hysteria2 节点后启用端口跳跃失败，正在回滚。"
@@ -5319,7 +5262,6 @@ generate_vless_ws_tls() {
     local uuid
     local preferred_domain
     local ws_path
-    local patch_file
     local uri
     local client_endpoint
     local encoded_path
@@ -5365,58 +5307,18 @@ generate_vless_ws_tls() {
 
     prepare_tls_node_context "vless-ws-tls" "yes" "2053" || return 1
 
-    patch_file=$(mktemp "${TMPDIR:-/tmp}/${APP_NAME}.vless-ws-tls.XXXXXX") || return 1
     if ! backup_node_state; then
-        rm -f -- "$patch_file"
         warn "备份节点状态失败，已取消创建 VLESS WS TLS 节点。"
         return 1
     fi
-    cat >"$patch_file" <<EOF
-{
-  "type": "vless",
-  "tag": "vless-ws-tls",
-  "listen": "::",
-  "listen_port": 2053,
-  "users": [
-    {
-      "name": "default",
-      "uuid": "${uuid}"
-    }
-  ],
-  "tls": {
-    "enabled": true,
-    "server_name": "${TLS_NODE_DOMAIN}",
-    "certificate_provider": "${TLS_NODE_CERT_TAG}",
-    "alpn": [
-      "http/1.1"
-    ]
-  },
-  "transport": {
-    "type": "ws",
-    "path": "${ws_path}"
-  }
-}
-EOF
 
     client_endpoint="${preferred_domain:-$TLS_NODE_DOMAIN}"
     encoded_path=$(url_encode "$ws_path")
     uri="vless://${uuid}@${client_endpoint}:443?encryption=none&security=tls&sni=${TLS_NODE_DOMAIN}&fp=chrome&type=ws&host=${TLS_NODE_DOMAIN}&path=${encoded_path}#VLESS_WS"
-    if ! save_node_state "vless-ws-tls" "vless-ws-tls" "$TLS_NODE_DOMAIN" "2053" "tcp" \
-        "$TLS_NODE_CERT_TAG" "$TLS_NODE_CERT_BASE" "$TLS_NODE_RECORD_ID" \
-        "$TLS_NODE_PROXIED" "$TLS_NODE_ORIGIN_RULE_OK" "$TLS_NODE_ORIGIN_RULE_ID" \
-        "$TLS_NODE_ORIGIN_PORT" "$preferred_domain" "$uri"; then
-        rm -f -- "$patch_file"
-        restore_node_state_backup || warn "恢复节点状态失败，请手动检查 ${NODE_STATE_FILE}。"
-        clear_node_state_backup
-        return 1
-    fi
-    if ! apply_tls_inbound_patch "$patch_file"; then
-        rm -f -- "$patch_file"
-        restore_failed_tls_state
-        return 1
-    fi
-    rm -f -- "$patch_file"
-    clear_node_state_backup
+    commit_tls_node 0 0 apply-vless-ws-tls "vless-ws-tls" \
+        "2053" "tcp" "$preferred_domain" "$uri" < \
+        <(printf '%s\0' "$TLS_NODE_DOMAIN" "$TLS_NODE_CERT_TAG" \
+            "$uuid" "$ws_path") || return 1
     if is_service_active; then
         wait_for_acme_certificate "$TLS_NODE_CERT_TAG" "$TLS_NODE_DOMAIN" \
             "$ACME_CERT_WAIT_TIMEOUT" || true
