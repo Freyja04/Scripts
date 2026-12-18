@@ -1,3 +1,17 @@
+/*
+@Name：WeTalk 每日签到
+[rewrite_local]
+^https:\/\/api\.wetalkapp\.com\/app\/(queryBalanceAndBonus|getProfile|getInviteCode|queryInviteInfo) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/wetalk.js
+^https:\/\/api\.wetalkapp\.com\/app\/getInviteCode url script-response-body https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/wetalk.js
+
+[task_local]
+ 32 0 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/wetalk.js, tag=WeTalk签到, enabled=true
+
+[MITM]
+hostname = api.wetalkapp.com
+
+*/
+
 function MD5(string) {
   function RotateLeft(lValue, iShiftBits) { return (lValue << iShiftBits) | (lValue >>> (32 - iShiftBits)); }
   function AddUnsigned(lX, lY) {
