@@ -10,8 +10,8 @@
 //     本脚本经节点查询, 每个节点出口单独计额); 任一源超额/失败自动降级, 不影响出结果。
 //
 // [task_local]
-// event-interaction IPCheck.js, tag=IPCheck, img-url=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Global.png, enabled=true
-// 远程版: event-interaction https://raw.githubusercontent.com/Freyja04/Scripts/main/IPCheck.js, tag=IPCheck, img-url=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Global.png, enabled=true
+// event-interaction IPCheck.js, tag=IPCheck, enabled=true
+// 远程版: event-interaction https://raw.githubusercontent.com/Freyja04/Scripts/main/IPCheck.js, tag=IPCheck, enabled=true
 //
 // 参数 (# 后, & 分隔, 均可选): MASK=1(打码IP)  TIMEOUT=4(单请求超时秒, 2~8)
 // ============================================================
