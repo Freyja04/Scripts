@@ -64,9 +64,9 @@ function finish(text) {
     const html = `<div style="font-family: -apple-system; font-size: large">${esc(text)
       .replace(/^(.*?):/gim, '<span style="font-weight: bold">$1</span>:')
       .replace(/\n/g, '<br/>')}</div>`
-    $done({ title: '网络信息 𝕏', htmlMessage: html })
+    $done({ title: '', htmlMessage: html })
   } else {
-    $notify('网络信息 𝕏', '', text)
+    $notify('IPCheck', '', text)
     $done()
   }
 }
@@ -78,9 +78,9 @@ function finishError(e) {
   const msg = String((e && e.message) || e || '未知错误')
   console.log('❗️', msg)
   if (isInteraction) {
-    $done({ title: '网络信息 𝕏', htmlMessage: `<div style="font-family: -apple-system; font-size: large">❌ ${esc(msg)}</div>` })
+    $done({ title: '', htmlMessage: `<div style="font-family: -apple-system; font-size: large">❌ ${esc(msg)}</div>` })
   } else {
-    $notify('网络信息 𝕏', '❌ 查询失败', msg)
+    $notify('IPCheck', '❌ 查询失败', msg)
     $done()
   }
 }
