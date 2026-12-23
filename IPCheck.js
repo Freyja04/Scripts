@@ -1,6 +1,6 @@
 // ============================================================
 // IPCheck 精简版 (Quantumult X) — 无需 API Key 版
-// 布局/字体与原 net-lsp-x 一致, 去掉节点行, 落地信息后加纯净度/风险值, 空一行显示 AI 可用性
+// 左右两列布局: 左边检测项 (加粗), 右边检测结果 (右对齐); 字体与原 net-lsp-x 一致, 无节点行/标题行
 //
 // 数据源 (全部免 key):
 //   落地归属: ip-api.com (失败时 IPQuery 兜底)
@@ -33,37 +33,43 @@ async function main() {
   const [direct, landing] = await Promise.all([getDirect(), getLanding()])
   const [purity, ai] = await Promise.all([getPurity(landing), aiPromise])
 
-  const lines = [
-    `IP: ${mask(direct.ip) || '-'}`,
-    `位置: ${direct.location || '-'}`,
-    `运营商: ${direct.isp || '-'}`,
-    '',
-    `落地 IP: ${mask(landing.ip) || '-'}`,
-    `位置: ${landing.location || '-'}`,
-    `运营商: ${landing.isp || '-'}`,
+  // 左右两列: [检测项, 检测结果], null 为分组空行
+  const rows = [
+    ['IP', mask(direct.ip) || '-'],
+    ['位置', direct.location || '-'],
+    ['运营商', direct.isp || '-'],
+    null,
+    ['落地 IP', mask(landing.ip) || '-'],
+    ['位置', landing.location || '-'],
+    ['运营商', landing.isp || '-'],
   ]
   if (purity) {
-    lines.push(`纯净度: ${purity.icon} ${purity.score}/100 ${purity.label} · ${purity.type}`)
-    lines.push(`风险值: ${purity.risk === null ? '—' : `${purity.risk}/100 ${purity.riskLabel}`}`)
+    rows.push(['纯净度', `${purity.icon} ${purity.score}/100 ${purity.label} · ${purity.type}`])
+    rows.push(['风险值', purity.risk === null ? '—' : `${purity.risk}/100 ${purity.riskLabel}`])
   } else {
-    lines.push('纯净度: 查询失败')
-    lines.push('风险值: —')
+    rows.push(['纯净度', '查询失败'])
+    rows.push(['风险值', '—'])
   }
-  lines.push('')
-  for (const r of ai) lines.push(`${r.icon} ${r.name}: ${r.status}`)
-  finish(lines.join('\n'))
+  rows.push(null)
+  for (const r of ai) rows.push([r.name, `${r.icon} ${r.status}`])
+  finish(rows)
 }
 
-function finish(text) {
+function finish(rows) {
   if (finished) return
   finished = true
   clearTimeout(watchdog)
+  const text = rows.map(r => (r ? `${r[0]}: ${r[1]}` : '')).join('\n')
   console.log(text)
   if (isInteraction) {
-    // 与原 net-lsp-x 相同的排版: -apple-system / large / 标签加粗 / 默认颜色
-    const html = `<div style="font-family: -apple-system; font-size: large">${esc(text)
-      .replace(/^(.*?):/gim, '<span style="font-weight: bold">$1</span>:')
-      .replace(/\n/g, '<br/>')}</div>`
+    // 左右布局用表格实现 (QX 弹窗对 flex 支持差, 表格列对齐更稳):
+    // 左列检测项加粗不换行, 右列结果右对齐, 长值自动折行
+    const body = rows.map(r => (r
+      ? `<tr><td style="font-weight: bold; white-space: nowrap; vertical-align: top; padding: 1px 14px 1px 0">${esc(r[0])}</td>` +
+        `<td style="text-align: right; vertical-align: top; padding: 1px 0; word-break: break-word">${esc(r[1])}</td></tr>`
+      : '<tr><td colspan="2" style="height: 0.7em; padding: 0"></td></tr>'
+    )).join('')
+    const html = `<table style="font-family: -apple-system; font-size: large; width: 100%; border-collapse: collapse">${body}</table>`
     $done({ title: '', htmlMessage: html })
   } else {
     $notify('IPCheck', '', text)
