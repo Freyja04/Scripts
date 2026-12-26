@@ -6,7 +6,7 @@
 
 @Author：Muse
 
-@Version：1.0.3
+@Version：1.0.4
 
 [filter_local]
 
@@ -14,12 +14,12 @@ host-suffix, xiaohuanxiong.com, direct
 
 [rewrite_local]
 
-^https:\/\/xiaohuanxiong\.com\/api\/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.3
+^https:\/\/xiaohuanxiong\.com\/api\/(web\/auth\/v1\/user_info|iam\/v1\/account|web\/points\/) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.4
 
 
 [task_local]
 
-5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.3, tag=小浣熊领积分, enabled=true
+5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.4, tag=小浣熊领积分, enabled=true
 
 [MITM]
 
@@ -45,8 +45,6 @@ function done(value) {
   finished = true;
   $done(value || {});
 }
-// 看门狗：任何异常都不能让脚本挂住
-setTimeout(() => done({}), 60000);
 
 function notify(subtitle, body, openUrl) {
   const opts = openUrl ? { "open-url": openUrl } : undefined;
@@ -266,7 +264,15 @@ async function claim() {
 }
 
 if (typeof $request !== "undefined" && $request && $request.headers) {
-  captureToken();
+  // 抓取模式：绝不挂定时器、绝不抛错，拿到就放行原请求
+  try {
+    captureToken();
+  } catch (e) {
+    console.log("[小浣熊领积分] 抓取异常 " + e);
+  }
+  done({});
 } else {
+  // 看门狗只在领取模式：任何异常都不能让任务挂住
+  setTimeout(() => done({}), 60000);
   claim();
 }
