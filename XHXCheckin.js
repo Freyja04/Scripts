@@ -6,7 +6,7 @@
 
 @Author：Muse
 
-@Version：1.0.2
+@Version：1.0.3
 
 [filter_local]
 
@@ -14,12 +14,12 @@ host-suffix, xiaohuanxiong.com, direct
 
 [rewrite_local]
 
-^https:\/\/xiaohuanxiong\.com\/api\/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.2
+^https:\/\/xiaohuanxiong\.com\/api\/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.3
 
 
 [task_local]
 
-5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.2, tag=小浣熊领积分, enabled=true
+5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.3, tag=小浣熊领积分, enabled=true
 
 [MITM]
 
