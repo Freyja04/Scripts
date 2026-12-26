@@ -1,31 +1,34 @@
-// 商汤小浣熊每日积分领取（Quantumult X）
-//
-// 一个脚本两种模式：
-// 1. 抓取模式（rewrite）：在 Safari 打开 xiaohuanxiong.com 并登录后，
-//    自动把登录态 xhx_token 存到 QX 本地存储，之后每次访问网页自动刷新。
-// 2. 领取模式（cron 定时任务）：查今日流水 -> 未到账则调 prepare 探测领取槽
-//    -> 等几秒复查流水。web 端常被无验证码放行、积分自动落账；
-//    若被验证码拦住，只发通知提醒手动领取，不自动过验证码。
-//
-// 安装（两步，脚本本身不能直接丢进重写引用，QX 只认 .snippet 规则文件）：
-//
-// 1. 重写引用：QX 设置 -> 重写 -> 规则资源（引用）-> 添加链接
-//    https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.snippet
-//    片段里已包含直连规则、抓 token 的重写规则和 MitM hostname。
-//    或在配置里写：
-//    [rewrite_remote]
-//    https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.snippet, tag=小浣熊领积分, enabled=true
-//
-// 2. 定时任务：配置里加
-//    [task_local]
-//    5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js, tag=小浣熊领积分, enabled=true
-//
-// 脚本更新后在 QX 里刷新一次远程资源，避免跑缓存的旧版。
-//
-// 说明：
-// - token 只存在手机本地（$persistentStore），不写进脚本和配置。
-// - 定时任务只在 QX 隧道开启时运行，iOS 后台可能延迟，建议设在早上用手机的时间。
-// - 每日积分 0 点重置不累计、当天 24 点前领取、每笔 7 天有效。
+//2026/12/26
+
+/*
+
+@Name：商汤小浣熊每日积分
+
+@Author：Muse
+
+@Version：1.0.0
+
+[filter_local]
+
+host-suffix, xiaohuanxiong.com, direct
+
+[rewrite_local]
+
+^https:\/\/xiaohuanxiong\.com\/api\/web\/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.0
+
+[task_local]
+
+5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.0, tag=小浣熊领积分, enabled=true
+
+[MITM]
+
+hostname = xiaohuanxiong.com
+
+*/
+
+// 说明：先在 Safari 打开 xiaohuanxiong.com 登录一次，脚本自动保存 xhx_token 到本地；
+// 每天 08:05 定时任务查流水，未到账则调 prepare 领取（web 端常无验证码放行），
+// 被验证码拦住时发通知提醒手动领取，不自动过验证码。token 只存在手机本地。
 
 const BASE = "https://xiaohuanxiong.com";
 const CLAIM_PAGE = BASE + "/work/home";
