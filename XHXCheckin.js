@@ -7,23 +7,20 @@
 //    -> 等几秒复查流水。web 端常被无验证码放行、积分自动落账；
 //    若被验证码拦住，只发通知提醒手动领取，不自动过验证码。
 //
-// 配置（全部写在这里，复制下面四段到 QX 配置对应位置即可，脚本走远程链接、不用下载到本地）：
+// 安装（两步，脚本本身不能直接丢进重写引用，QX 只认 .snippet 规则文件）：
 //
-// [filter_local]
-// host-suffix, xiaohuanxiong.com, direct
+// 1. 重写引用：QX 设置 -> 重写 -> 规则资源（引用）-> 添加链接
+//    https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.snippet
+//    片段里已包含直连规则、抓 token 的重写规则和 MitM hostname。
+//    或在配置里写：
+//    [rewrite_remote]
+//    https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.snippet, tag=小浣熊领积分, enabled=true
 //
-// [rewrite_local]
-// ^https://xiaohuanxiong\.com/api/web/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/main/XHXCheckin.js
+// 2. 定时任务：配置里加
+//    [task_local]
+//    5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js, tag=小浣熊领积分, enabled=true
 //
-// [mitm]
-// hostname = %APPEND% xiaohuanxiong.com
-//
-// [task_local]
-// 5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/main/XHXCheckin.js, tag=小浣熊领积分, enabled=true
-//
-// 直连规则放在 [filter_local] 是为了避免节点 IP 触发风控验证码；
-// 如果你的配置里已有 xiaohuanxiong.com 的规则，不要重复添加。
-// 脚本更新后在 QX 里刷新一次远程脚本资源，避免跑缓存的旧版。
+// 脚本更新后在 QX 里刷新一次远程资源，避免跑缓存的旧版。
 //
 // 说明：
 // - token 只存在手机本地（$persistentStore），不写进脚本和配置。
