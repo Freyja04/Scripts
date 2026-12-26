@@ -6,7 +6,7 @@
 
 @Author：Muse
 
-@Version：1.1.0
+@Version：1.1.1
 
 [filter_local]
 
@@ -14,12 +14,12 @@ host-suffix, xiaohuanxiong.com, direct
 
 [rewrite_local]
 
-^https:\/\/xiaohuanxiong\.com\/api\/(web\/auth\/v1\/user_info|iam\/v1\/account|web\/points\/) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.1.0
+^https:\/\/xiaohuanxiong\.com\/api\/(web\/auth\/v1\/user_info|iam\/v1\/account|web\/points\/) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.1.1
 
 
 [task_local]
 
-5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.1.0, tag=小浣熊领积分, enabled=true
+5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.1.1, tag=小浣熊领积分, enabled=true
 
 [MITM]
 
@@ -277,6 +277,8 @@ async function claim() {
     const line = await claimOne(map[ids[i]]);
     lines.push((ids.length > 1 ? "账号" + (i + 1) + "：" : "") + line);
   }
+  // 结果写一份到脚本日志（只有状态/积分/余额，不含 token 和账号标识）
+  console.log("[小浣熊领积分] 结果 " + lines.join(" | "));
   const needManual = lines.some((l) => l.includes("待人工") || l.includes("已失效"));
   notify(ids.length > 1 ? "多账号领取结果" : lines[0].split("，")[0], lines.join("\n"), needManual ? CLAIM_PAGE : undefined);
   return done({});
