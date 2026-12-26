@@ -6,7 +6,7 @@
 
 @Author：Muse
 
-@Version：1.0.0
+@Version：1.0.1
 
 [filter_local]
 
@@ -14,15 +14,17 @@ host-suffix, xiaohuanxiong.com, direct
 
 [rewrite_local]
 
-^https:\/\/xiaohuanxiong\.com\/api\/web\/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.0
+^https:\/\/xiaohuanxiong\.com\/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.1
+
+^https:\/\/xiaohuanxiong\.com\/ url script-response-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.1
 
 [task_local]
 
-5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.0, tag=小浣熊领积分, enabled=true
+5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.1, tag=小浣熊领积分, enabled=true
 
 [MITM]
 
-hostname = xiaohuanxiong.com
+hostname = %APPEND% xiaohuanxiong.com
 
 */
 
@@ -69,10 +71,17 @@ function headerValue(headers, name) {
 function captureToken() {
   const headers = $request.headers || {};
   let token = "";
-  const cookie = headerValue(headers, "Cookie");
+  // 请求 Cookie（已登录后的接口请求）和响应 Set-Cookie（登录成功那一刻）都认
+  const cookie =
+    headerValue(headers, "Cookie") +
+    ";" +
+    (typeof $response !== "undefined" && $response
+      ? headerValue($response.headers, "Set-Cookie")
+      : "");
   const m = cookie.match(/(?:^|;\s*)xhx_token=([^;]+)/) ||
             cookie.match(/(?:^|;\s*)[A-Za-z0-9_-]*raccoon_token=([^;]+)/);
   if (m) token = decodeURIComponent(m[1]).trim();
+  console.log("[小浣熊领积分] 抓取触发 " + ($request.url || "") + " token=" + (token ? "有" : "无"));
   if (!token) {
     const auth = headerValue(headers, "Authorization");
     const b = auth.match(/^Bearer\s+(.+)$/i);
