@@ -6,7 +6,7 @@
 
 @Author：Muse
 
-@Version：1.0.6
+@Version：1.1.0
 
 [filter_local]
 
@@ -14,12 +14,12 @@ host-suffix, xiaohuanxiong.com, direct
 
 [rewrite_local]
 
-^https:\/\/xiaohuanxiong\.com\/api\/(web\/auth\/v1\/user_info|iam\/v1\/account|web\/points\/) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.6
+^https:\/\/xiaohuanxiong\.com\/api\/(web\/auth\/v1\/user_info|iam\/v1\/account|web\/points\/) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.1.0
 
 
 [task_local]
 
-5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.6, tag=小浣熊领积分, enabled=true
+5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.1.0, tag=小浣熊领积分, enabled=true
 
 [MITM]
 
@@ -33,7 +33,8 @@ hostname = xiaohuanxiong.com
 
 const BASE = "https://xiaohuanxiong.com";
 const CLAIM_PAGE = BASE + "/work/home";
-const KEY_TOKEN = "xhx_checkin_token";
+const KEY_TOKEN = "xhx_checkin_token"; // 旧版单账号键，自动迁移
+const KEY_ACCOUNTS = "xhx_checkin_accounts"; // 多账号 {账号标识: token}
 const KEY_DEVICE = "xhx_checkin_device_id";
 const UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 " +
@@ -64,6 +65,37 @@ function headerValue(headers, name) {
   return "";
 }
 
+// ---------- 多账号存储 ----------
+function b64urlDecode(str) {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let out = "", buf = 0, bits = 0;
+  for (const c of str) {
+    const v = chars.indexOf(c);
+    if (v < 0) continue;
+    buf = (buf << 6) | v; bits += 6;
+    if (bits >= 8) { bits -= 8; out += String.fromCharCode((buf >> bits) & 255); }
+  }
+  return out;
+}
+function accountId(token) {
+  try {
+    const payload = JSON.parse(b64urlDecode(token.split(".")[1] || ""));
+    const id = payload.sub || payload.user_id || payload.uid || payload.id;
+    if (id) return String(id);
+  } catch (e) {}
+  return "default";
+}
+function loadAccounts() {
+  let map = {};
+  try { map = JSON.parse($prefs.valueForKey(KEY_ACCOUNTS) || "{}") || {}; } catch (e) {}
+  const legacy = $prefs.valueForKey(KEY_TOKEN);
+  if (legacy && !Object.values(map).includes(legacy)) map[accountId(legacy)] = legacy;
+  return map;
+}
+function saveAccounts(map) {
+  return $prefs.setValueForKey(JSON.stringify(map), KEY_ACCOUNTS);
+}
+
 // ---------- 抓取模式 ----------
 function captureToken() {
   const headers = $request.headers || {};
@@ -85,10 +117,13 @@ function captureToken() {
     if (b) token = b[1].trim();
   }
   if (token && token.length > 20) {
-    const old = $prefs.valueForKey(KEY_TOKEN);
-    if (old !== token) {
-      const ok = $prefs.setValueForKey(token, KEY_TOKEN);
-      notify("登录态已保存", (old ? "xhx_token 已更新" : "xhx_token 已抓取") + "，写入结果 " + ok + "，回读 " + ($prefs.valueForKey(KEY_TOKEN) === token ? "一致" : "不一致"));
+    const map = loadAccounts();
+    const id = accountId(token);
+    if (map[id] !== token) {
+      const isNew = !(id in map);
+      map[id] = token;
+      const ok = saveAccounts(map);
+      notify("登录态已保存", (isNew ? "新账号已添加" : "账号登录态已更新") + "，共 " + Object.keys(map).length + " 个账号，写入结果 " + ok);
     }
   }
   done({});
@@ -194,28 +229,15 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function claim() {
-  const token = $prefs.valueForKey(KEY_TOKEN);
-  if (!token) {
-    notify(
-      "还没抓到登录态",
-      "先在 Safari 打开 xiaohuanxiong.com 登录一次，脚本会自动保存 xhx_token",
-      CLAIM_PAGE
-    );
-    return done({});
-  }
-
+async function claimOne(token) {
+  // 返回一行结果文本，不直接发通知（多账号汇总后统一发）
   try {
-    // 1. 先查流水，今天已到账就不用再领
     let items = await fetchBills(token);
     let granted = todayGrant(items);
     if (granted !== null) {
       const bal = await fetchBalance(token);
-      notify("今日已到账", "每日积分 +" + granted + (bal !== null ? "，当前余额 " + bal : ""));
-      return done({});
+      return "今日已到账 +" + granted + (bal !== null ? "，余额 " + bal : "");
     }
-
-    // 2. 登录心跳（续期）+ prepare 探测领取槽；web 端常无验证码放行
     try {
       await request(token, "POST", "/api/web/auth/v1/devices_current_heartbeat", {}, {
         "X-Client-Platform": "web",
@@ -228,39 +250,36 @@ async function claim() {
     const prep = await request(token, "POST", "/api/web/points/v2/daily-claim/prepare", {});
     const claimable = !!(prep && String(prep.claim_token || "").trim());
     const points = Number(prep && prep.points) || 300;
-
-    // 3. 等落账后复查流水（实测到账比 prepare 晚几秒）
     await sleep(5000);
     items = await fetchBills(token);
     granted = todayGrant(items);
     if (granted !== null) {
       const bal = await fetchBalance(token);
-      notify("领取成功", "每日积分 +" + granted + (bal !== null ? "，当前余额 " + bal : ""));
-      return done({});
+      return "领取成功 +" + granted + (bal !== null ? "，余额 " + bal : "");
     }
-
-    if (claimable) {
-      notify(
-        "待人工领取",
-        "今日 " + points + " 积分需要过验证码，点开小浣熊手动领取（24 点前有效）",
-        CLAIM_PAGE
-      );
-    } else {
-      notify("今日无可领积分", "prepare 未返回领取槽，流水里也没有今日到账，稍后再看");
-    }
-    return done({});
+    if (claimable) return "待人工领取（" + points + " 积分需过验证码，24 点前手动领）";
+    return "今日无可领积分";
   } catch (e) {
-    if (e && e.authExpired) {
-      notify(
-        "登录态已失效",
-        "在 Safari 打开 xiaohuanxiong.com 重新登录一次，脚本会自动更新 xhx_token",
-        CLAIM_PAGE
-      );
-    } else {
-      notify("领取失败", String((e && e.message) || e));
-    }
+    if (e && e.authExpired) return "登录态已失效，请重新登录该账号";
+    return "领取失败：" + String((e && e.message) || e);
+  }
+}
+
+async function claim() {
+  const map = loadAccounts();
+  const ids = Object.keys(map);
+  if (!ids.length) {
+    notify("还没抓到登录态", "先在浏览器打开 xiaohuanxiong.com 登录一次，脚本会自动保存", CLAIM_PAGE);
     return done({});
   }
+  const lines = [];
+  for (let i = 0; i < ids.length; i++) {
+    const line = await claimOne(map[ids[i]]);
+    lines.push((ids.length > 1 ? "账号" + (i + 1) + "：" : "") + line);
+  }
+  const needManual = lines.some((l) => l.includes("待人工") || l.includes("已失效"));
+  notify(ids.length > 1 ? "多账号领取结果" : lines[0].split("，")[0], lines.join("\n"), needManual ? CLAIM_PAGE : undefined);
+  return done({});
 }
 
 if (typeof $request !== "undefined" && $request && $request.headers) {
