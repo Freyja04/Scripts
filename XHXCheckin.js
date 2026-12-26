@@ -6,7 +6,7 @@
 
 @Author：Muse
 
-@Version：1.0.5
+@Version：1.0.6
 
 [filter_local]
 
@@ -14,12 +14,12 @@ host-suffix, xiaohuanxiong.com, direct
 
 [rewrite_local]
 
-^https:\/\/xiaohuanxiong\.com\/api\/(web\/auth\/v1\/user_info|iam\/v1\/account|web\/points\/) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.5
+^https:\/\/xiaohuanxiong\.com\/api\/(web\/auth\/v1\/user_info|iam\/v1\/account|web\/points\/) url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.6
 
 
 [task_local]
 
-5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.5, tag=小浣熊领积分, enabled=true
+5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.6, tag=小浣熊领积分, enabled=true
 
 [MITM]
 
@@ -85,29 +85,24 @@ function captureToken() {
     if (b) token = b[1].trim();
   }
   if (token && token.length > 20) {
-    const old = $persistentStore.read(KEY_TOKEN);
+    const old = $prefs.valueForKey(KEY_TOKEN);
     if (old !== token) {
-      const ok = $persistentStore.write(token, KEY_TOKEN);
-      notify("登录态已保存", (old ? "xhx_token 已更新" : "xhx_token 已抓取") + "，写入结果 " + ok + "，回读 " + ($persistentStore.read(KEY_TOKEN) === token ? "一致" : "不一致"));
-    } else {
-      notify("登录态已存在", "token 未变化，无需重复保存");
+      const ok = $prefs.setValueForKey(token, KEY_TOKEN);
+      notify("登录态已保存", (old ? "xhx_token 已更新" : "xhx_token 已抓取") + "，写入结果 " + ok + "，回读 " + ($prefs.valueForKey(KEY_TOKEN) === token ? "一致" : "不一致"));
     }
-  } else {
-    // 诊断：请求头里到底有什么（只报键名，不报值）
-    notify("抓取未拿到 token", "请求头键名：" + Object.keys(headers).join(","));
   }
   done({});
 }
 
 // ---------- 领取模式 ----------
 function deviceId() {
-  let id = $persistentStore.read(KEY_DEVICE);
+  let id = $prefs.valueForKey(KEY_DEVICE);
   if (!id) {
     id = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
       const r = (Math.random() * 16) | 0;
       return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
     });
-    $persistentStore.write(id, KEY_DEVICE);
+    $prefs.setValueForKey(id, KEY_DEVICE);
   }
   return id;
 }
@@ -200,7 +195,7 @@ function sleep(ms) {
 }
 
 async function claim() {
-  const token = $persistentStore.read(KEY_TOKEN);
+  const token = $prefs.valueForKey(KEY_TOKEN);
   if (!token) {
     notify(
       "还没抓到登录态",
