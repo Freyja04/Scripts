@@ -1,8 +1,0 @@
-; 商汤小浣熊每日积分领取（Quantumult X 重写引用片段）
-; 用法：QX 设置 -> 重写 -> 规则资源（引用）-> 添加下面这个链接
-; https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.snippet
-; 定时任务仍需在配置 [task_local] 里加一行：
-; 5 8 * * * https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js, tag=小浣熊领积分, enabled=true
-host-suffix, xiaohuanxiong.com, direct
-^https://xiaohuanxiong\.com/api/web/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js
-hostname = xiaohuanxiong.com
