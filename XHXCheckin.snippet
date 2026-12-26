@@ -1,0 +1,5 @@
+# 商汤小浣熊每日积分 - 登录态抓取
+# QX 设置 -> 重写 -> 规则资源 添加本链接；定时任务行仍需在配置 [task_local] 手动加（见 XHXCheckin.js 头部）
+host-suffix, xiaohuanxiong.com, direct
+^https:\/\/xiaohuanxiong\.com\/api\/ url script-request-header https://raw.githubusercontent.com/Freyja04/Scripts/refs/heads/main/XHXCheckin.js?v=1.0.2
+hostname = xiaohuanxiong.com
